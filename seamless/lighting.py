@@ -1,0 +1,134 @@
+"""光照均匀化：只调亮度，红绿蓝乘同一个增益，不改变颜色。"""
+import cv2
+import numpy as np
+
+from .color import luminance
+
+
+def _blur(a, sigma):
+    return cv2.GaussianBlur(a, (0, 0), sigma, borderType=cv2.BORDER_CONSTANT)
+
+
+def smooth_field(values, weight, sigma):
+    """带权的局部线性拟合：每个位置用周围的点拟合一个小平面。
+
+    普通模糊在图像边缘会偏（只看得到一侧），局部拟合平面没有这个问题。
+    """
+    h, w = values.shape
+    y, x = np.mgrid[0:h, 0:w].astype(np.float64)
+    x = (x - w / 2) / sigma
+    y = (y - h / 2) / sigma
+    f = values.astype(np.float64)
+    m = weight.astype(np.float64)
+    b = {k: _blur(m * v, sigma) for k, v in {
+        "1": np.ones_like(x), "x": x, "y": y, "xx": x * x, "xy": x * y, "yy": y * y,
+        "f": f, "fx": f * x, "fy": f * y}.items()}
+    # 把坐标原点移到每个像素自己身上
+    m0 = np.maximum(b["1"], 1e-9)
+    mx, my = b["x"] - x * m0, b["y"] - y * m0
+    mxx = b["xx"] - 2 * x * b["x"] + x * x * m0
+    myy = b["yy"] - 2 * y * b["y"] + y * y * m0
+    mxy = b["xy"] - x * b["y"] - y * b["x"] + x * y * m0
+    fx, fy = b["fx"] - x * b["f"], b["fy"] - y * b["f"]
+    ridge = 1e-3 * m0
+    A = np.stack([np.stack([m0, mx, my], -1), np.stack([mx, mxx + ridge, mxy], -1),
+                  np.stack([my, mxy, myy + ridge], -1)], -2)
+    rhs = np.stack([b["f"], fx, fy], -1)[..., None]
+    return np.linalg.solve(A, rhs)[..., 0, 0].astype(np.float32)
+
+
+def dark_spots(lum, window):
+    """比周围典型亮度暗得多的小块：孔、深缝。它们是材质本身的结构，不能算成光线暗。"""
+    top = float(np.percentile(lum, 99.5)) + 1e-6
+    code = np.round(np.sqrt(np.clip(lum / top, 0, 1)) * 255).astype(np.uint8)
+    k = int(np.clip(window, 3, 0.8 * min(lum.shape))) // 2 * 2 + 1
+    base = (cv2.medianBlur(code, k).astype(np.float32) / 255) ** 2 * top
+    spots = (lum < 0.5 * base).astype(np.uint8)
+    return cv2.dilate(spots, np.ones((3, 3), np.uint8)) > 0
+
+
+def estimate_light(rgb, scale_px, work=256, detail=1280):
+    """估计缓慢变化的亮度。scale_px 越大，只有越大范围的明暗才算光照。
+
+    孔和深缝自动排除在外；大块特别深或特别亮的地方（深色拼块、大片污渍）降低比重，避免周围出现光晕。
+    返回缩小的对数亮度图。
+    """
+    h, w = rgb.shape[:2]
+    f = max(1.0, max(h, w) / work)
+    size = (max(8, round(w / f)), max(8, round(h / f)))
+    lum = luminance(rgb)
+    k = max(1.0, max(h, w) / detail)
+    if k > 1:
+        lum = cv2.resize(lum, (round(w / k), round(h / k)), interpolation=cv2.INTER_AREA)
+    keep = (~dark_spots(lum, 0.5 * scale_px / k)).astype(np.float32)
+    num = cv2.resize(lum * keep, size, interpolation=cv2.INTER_AREA)
+    den = cv2.resize(keep, size, interpolation=cv2.INTER_AREA)
+    # 先平均再取对数：皮纹深浅的变化不会被当成亮度变化
+    small = np.log(np.maximum(num / np.maximum(den, 1e-3), 1e-4))
+    small = np.where(den > 0.05, small, 0)
+    den = np.where(den > 0.05, den, 0)
+    sigma = max(1.5, scale_px / f)
+    weight = den
+    for i in range(3):
+        light = smooth_field(small, weight, sigma)
+        light = light + smooth_field(small - light, weight, sigma)   # 再估一次，补回暗角这类弯曲的明暗
+        off = small - light
+        off = off - np.median(off[den > 0]) if (den > 0).any() else off
+        weight = den / (1 + (off / 0.4) ** 4)
+    return light
+
+
+def gain_map(log_light, shape, strength=1.0, limits=(0.5, 2.0)):
+    """由光照图算出逐像素增益，基准是光照的中位数。"""
+    g = np.exp(strength * (np.median(log_light) - log_light)).astype(np.float32)
+    g = cv2.resize(g, (shape[1], shape[0]), interpolation=cv2.INTER_CUBIC)
+    return np.clip(g, *limits)
+
+
+def even_out(rgb, scale_px=None, strength=1.0, limits=(0.5, 2.0)):
+    """返回 (校正后的图, 增益图)。scale_px 默认取短边的四分之一，只处理大范围的明暗。"""
+    scale_px = scale_px or min(rgb.shape[:2]) / 4
+    if strength <= 0:
+        return rgb, np.ones(rgb.shape[:2], np.float32)
+    g = gain_map(estimate_light(rgb, scale_px), rgb.shape[:2], strength, limits)
+    return rgb * g[:, :, None], g
+
+
+def tint_gain(rgb, scale_px, strength=1.0, limit=1.3, work=256):
+    """可选：压平大范围的偏色（例如反光造成的一边偏黄一边偏灰）。默认不开，因为会同时压平天然色差。
+
+    返回缩小的三通道增益，按材质当地的颜色归一，只改颜色不改明暗。
+    """
+    h, w = rgb.shape[:2]
+    f = max(1.0, max(h, w) / work)
+    small = cv2.resize(rgb, (max(8, round(w / f)), max(8, round(h / f))), interpolation=cv2.INTER_AREA)
+    lum = np.maximum(luminance(small), 1e-5)
+    one = np.ones(lum.shape, np.float32)
+    g = []
+    for k in range(3):
+        ratio = np.log(np.maximum(small[..., k], 1e-5) / lum)
+        low = smooth_field(ratio, one, max(1.5, scale_px / f))
+        g.append(np.exp(strength * (np.median(low) - low)))
+    g = np.clip(np.stack(g, -1), 1 / limit, limit).astype(np.float32)
+    s = max(1.5, scale_px / f)
+    base = np.stack([smooth_field(small[..., k], one, s) for k in range(3)], -1)
+    base = np.maximum(base, 1e-5)
+    return (g * (luminance(base) / luminance(base * g))[..., None]).astype(np.float32)
+
+
+def flat_field(rgb, flat, smooth_px=None):
+    """平场校正：除以同样条件下拍的灰卡照片。
+
+    灰卡本身没有颜色，所以三个通道都校正到同一个亮度，灯光的明暗和偏色一起去掉。
+    """
+    if flat.shape != rgb.shape:
+        raise ValueError("灰卡照片和样品照片的尺寸不同，必须是同一台相机、同样设置拍的")
+    clipped = float((flat.max(axis=2) > 0.985).mean())
+    if clipped > 0.001:
+        raise ValueError(f"灰卡照片过曝（{clipped:.1%} 的像素到顶），不能用来校正")
+    smooth_px = smooth_px or min(rgb.shape[:2]) / 40
+    f = max(1.0, max(rgb.shape[:2]) / 1024)
+    small = cv2.resize(flat, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), max(1.0, smooth_px / f), borderType=cv2.BORDER_REFLECT)
+    gain = float(luminance(small).mean()) / np.maximum(small, 1e-4)
+    return rgb * cv2.resize(gain, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_CUBIC)

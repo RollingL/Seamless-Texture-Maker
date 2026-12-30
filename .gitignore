@@ -1,0 +1,23 @@
+# 图片、结果和安装包只留在本机，不放进公开仓库
+samples/*
+!samples/*.csv
+results/*
+!results/*.csv
+!results/*.txt
+!results/*.html
+交付/
+工程/
+*.tif
+*.tiff
+*.png
+*.jpg
+*.jpeg
+*.zip
+!tests/**/*.png
+# 临时文件
+__pycache__/
+.pytest_cache/
+*.pyc
+build/
+dist/
+node_modules/

@@ -1,0 +1,56 @@
+﻿文件,材质,分组,路线,可用区域,每毫米像素,标定来源,最短孔距毫米,采集方式
+candidates/stock/embossed-leatherette-diamond-freeimages-01.jpg,"Grey automotive leatherette, embossed diamond dimple grid wi",压纹,,"200,750,5000,1750",,,,照片
+candidates/commons/perforated-metal-gray-ppd-01.jpg,"Light grey painted perforated metal, round holes, staggered ",打孔,,"100,60,2300,1540",,,,照片
+candidates/web/dot-lattice-printed-zenodo-01.jpg,Printed coated fabric with a regular lattice of small dark g,打孔,,"10,60,1380,1030",,,,照片
+candidates/commons/perforated-metal-green-ppd-02.jpg,"Dark green/blue coated perforated metal, large holes, gravel",打孔,,"0,0,3888,2592",,,,照片
+candidates/stock/leather-dark-grain-freeimages-01.jpg,Dark brown natural-grain leather,皮革,,"150,900,1300,2750",,,,照片
+candidates/scans/leather-fabric01-polyhaven-8k.png,"Aged chestnut leather, fine grain, blotchy natural colour va",皮革,,"2000,5500,4500,8000",20.48,来源网站标注 400 mm,,扫描
+candidates/scans/leather-red02-polyhaven-8k.png,"Red-brown leather, pebble grain with directional creases",皮革,,"3712,2432,8150,6900",,,,扫描
+candidates/stock/leather-black-pebble-freeimages-01.jpg,"Black leatherette, coarse pebble grain",皮革,,"1024,0,2500,1662",,,,照片
+candidates/web/woven-twill-black-smlscan-01.tif,Black heavyweight broken-twill abaca fabric (Bananatex HW Tw,织物,,"100,100,4624,4624",47.24409,扫描仪 1200 dpi,,扫描
+candidates/stock/woven-upholstery-ppd-gray-01.jpg,Grey woven upholstery fabric,织物,,"500,250,3500,2250",,,,照片
+candidates/scans/suede-scuba-polyhaven-4k.png,"Turquoise scuba suede (microsuede on knit), Alcantara stand-",麂皮绒面,,"200,200,3900,3800",14.36084,来源网站标注,,扫描
+candidates/stock/suede-velvet-red-freeimages-01.jpg,Red short-pile velvet / suede-like fabric (not confirmed Alc,麂皮绒面,,"1100,1500,4700,3000",,,,照片
+candidates/web/embossed-plastic-grid-brown-ppd-01.jpg,Brown plastic / laminate with fine embossed square grid,压纹,,"1500,800,3300,2900",,,,照片
+candidates/web/leather-nappa-grey-smlscan-01.tif,"Grey smooth nappa leather with hair pores, flatbed scan",皮革,,"400,500,4600,4600",47.24409,扫描仪 1200 dpi,,扫描
+candidates/web/carbon-fibre-satin-nasa-01.tif,"Real dry carbon-fibre fabric, satin-type weave",碳纤维,,"1350,60,2080,640",,,,照片
+candidates/scans/leather-brown-polyhaven-8k.png,"Brown matte upholstery leather, elongated grain",皮革,,"128,128,3584,3584",20.48,来源网站标注 400 mm,,扫描
+candidates/web/leather-pvc-grain-silver-zenodo-01.jpg,Silver-grey grained PVC leatherette,皮革,,"150,0,1160,1090",,,,照片
+candidates/web/embossed-herringbone-grey-zenodo-01.jpg,Grey synthetic leather embossed with a herringbone pattern,压纹,,"60,40,1620,900",,,,照片
+candidates/web/woven-twill-grey-zenodo-01.jpg,"Blue-grey twill fabric, phone close-up",织物,,"200,900,1836,2900",,,,照片
+candidates/scans/woven-hessian230-polyhaven-4k.png,Open plain-weave jute hessian,织物,,"200,200,3900,3870",15.24093,来源网站标注,,扫描
+candidates/scans/woven-wafflepique-polyhaven-4k.png,Yellow waffle pique cotton,织物,,"200,200,3900,3840",14.58741,来源网站标注,,扫描
+candidates/scans/woven-herringbone-polyhaven-4k.png,Grey poly-wool herringbone twill,织物,,"200,200,3900,3980",15.16588,来源网站标注,,扫描
+candidates/scans/grate-rusty-polyhaven-4k.png,Rusty metal plate with recessed slots in a basket pattern,打孔,,"100,100,4000,4000",8.192,来源网站标注 500 mm,,扫描
+candidates/commons/leather-tan-creased-ppd-01.jpg,Tan creased leather-look sheet,皮革,,"300,1100,2900,2300",,,,照片
+candidates/commons/leather-faux-brown-ppd-03.jpg,"Brown faux leather, fine grain",皮革,,"1650,450,2750,1550",,,,照片
+candidates/stock/perforated-rubber-imageafter-01.jpg,Weathered dark rubber/plastic sheet with holes,打孔,,"150,200,2000,1350",,,,照片
+wood/european-walnut-straight-polyhaven-8k.jpg,"European walnut veneer, fine straight grain, single surface",木纹,,"900,3760,6650,7900",8.192,来源网站标注的实际尺寸,,扫描
+wood/grey-oak-straight-polyhaven-4k.jpg,"Grey oak veneer, straight grain (quarter-sawn look) with lig",木纹,,"430,610,3300,3480",4.096,来源网站标注的实际尺寸,,扫描
+wood/ribbon-stripe-straight-ppd-01.jpg,"Red-brown varnished wood, straight grain with ribbon stripe,",木纹,,"300,250,2650,1650",,,,照片
+wood/walnut-stain-straight-ppd-02.jpg,"Wood with walnut stain, coarse straight grain, dark pores, s",木纹,,"80,80,2950,2510",,,,照片
+wood/flame-cathedral-ambientcg-wood099-4k.jpg,"Softwood plywood face, large cathedral / flame grain with sm",木纹,,"690,300,3560,1740",,,,扫描
+wood/light-cathedral-ambientcg-wood047-8k.jpg,"Light brown open-pore wood, large cathedral with closed ring",木纹,,"900,150,6050,1820",10.24,来源网站标注的实际尺寸,,扫描
+wood/reddish-cathedral-ppd-03.jpg,"Reddish finished wood, one large S-shaped cathedral, single ",木纹,,"1220,80,3060,3040",,,,照片
+wood/walnut-cathedral-polyhaven-4k.jpg,"Walnut veneer, one cathedral (crown) band between straight g",木纹,,"560,1240,3430,3060",4.096,来源网站标注的实际尺寸,,扫描
+wood/curly-figure-ambientcg-wood093-4k.jpg,"Orange-brown wood with curly (rippled) figure and wavy, most",木纹,,"500,250,3400,1700",5.12,来源网站标注的实际尺寸,,扫描
+wood/oak-planks-polyhaven-4k.jpg,"Oak planks, varnished: about 10 strips joined edge to edge, ",木纹,,"560,430,3430,3300",3.413,来源网站标注的实际尺寸,,扫描
+candidates/scene-photos/marble-slab-gray-diagonal-ppd-01.jpg,"Marble slab, white/grey with strong diagonal veins",场景,,"0,0,4500,3240",,,,照片
+candidates/scene-scans/brick-wall-polyhaven-01.jpg,"Red brick wall, running bond, recessed grey mortar",场景,,"64,2624,8000,8000",5.85143,来源网站标注 1400 mm,,扫描
+candidates/scene-scans/floor-tiles-polyhaven-01.jpg,"Brown square ceramic/terracotta floor tiles, dark grout",场景,,"0,2340,7040,8192",4.81882,来源网站标注 1700 mm,,扫描
+candidates/scene-scans/interlocking-pavers-polyhaven-01.jpg,"Interlocking zigzag concrete pavers, grey-brown with scatter",场景,,"832,832,7744,8000",3.2768,来源网站标注 2500 mm,,扫描
+candidates/scene-photos/stucco-wall-white-ppd-01.jpg,White coarse stucco / textured plaster wall,场景,,"0,0,3700,3120",,,,照片
+candidates/scene-photos/brick-wall-terracotta-ppd-01.jpg,"Terracotta/red brick wall, running bond, vertically grooved ",场景,,"260,130,3780,2470",,,,照片
+candidates/scene-scans/mosaic-parquet-polyhaven-01.jpg,"Varnished wood floor, narrow strips laid in straight rows",场景,,"128,128,7936,6540",3.64089,来源网站标注 2250 mm,,扫描
+candidates/scene-photos/wall-tile-vintage-blue-ppd-01.jpg,"Vintage crackle-glazed wall tiles, white with blue marbling,",场景,,"0,135,3560,2310",,,,照片
+candidates/scene-scans/concrete-floor-polyhaven-01.jpg,Worn grey concrete floor with scratches and chips (looks coa,场景,,"64,64,6720,4160",2.73067,来源网站标注 3000 mm,,扫描
+candidates/scene-photos/veined-stone-slab-white-olive-ppd-01.jpg,"Polished veined stone slab, white/olive/rust with branching ",场景,,"0,0,4608,3456",,,,照片
+candidates/scene-scans/plaster-wall-polyhaven-01.jpg,"Light grey painted exterior plaster wall, faint stains and f",场景,,"576,576,7744,6464",4.096,来源网站标注 2000 mm,,扫描
+candidates/scene-photos/concrete-wall-gray-ppd-01.jpg,"Smooth grey concrete/cement wall, small pits (looks painted)",场景,,"1560,520,4160,2900",,,,照片
+candidates/scene-scans/marble-ambientcg-01.jpg,"Beige-yellow marble (ambientCG Marble026), fine fossil and c",场景,,"832,1344,6464,6976",,,,扫描
+candidates/scene-photos/polished-granite-gold-ppd-01.jpg,"Polished granite, gold/grey speckle with rust swirls and dar",场景,,"0,0,4608,3456",,,,照片
+candidates/scene-photos/brick-wall-vertical-tan-ppd-03.jpg,"Tan brick wall, bricks set upright in offset rows",场景,,"0,165,3888,2560",,,,照片
+semi/半真实-灰纳帕-错行孔.png,真皮扫描＋合成孔,半真实打孔皮革,,,,,4.3012,半真实
+semi/半真实-灰纳帕-直排孔.png,真皮扫描＋合成孔,半真实打孔皮革,,,47.244,合成时设定,,半真实
+semi/半真实-棕皮-错行孔-有透视.png,真皮扫描＋合成孔,半真实打孔皮革,,,20.48,合成时设定,,半真实
+semi/半真实-红皮-细密孔.png,真皮扫描＋合成孔,半真实打孔皮革,,,13.653,合成时设定,,半真实

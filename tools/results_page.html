@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>无缝贴图第 0 步结果</title>
+<meta name="claude:search" content="无缝贴图工具第 0 步算法验证的结果报告：每种材质的通过情况、逐张三联图（原图选区、四角交汇处原始大小、5×5 平铺）、还没解决的问题和下一步。白底、深红色带、材质图片为主，像一本材质样册。">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700;900&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1a1210);--ink:light-dark(#1d1412,#f3e9e4);--dim:light-dark(#6a5a55,#b9a69f);
+--band:light-dark(#5b1d1a,#3d1311);--on:#fff3ec;--rule:light-dark(#ddd3cd,#43322d);--soft:light-dark(#f4ece6,#271b18);
+--a:light-dark(#1f6f54,#58b894);--b:light-dark(#c98a12,#e0ac45);--c:light-dark(#b3261e,#ef7a6e);--onbar:light-dark(#fff,#1a1210)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}html{scroll-padding-top:16px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 "Noto Sans SC","Microsoft YaHei","PingFang SC",sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}.in{max-width:1180px;margin:0 auto}
+.top{background:var(--band);color:var(--on);padding-bottom:0}
+h1{font-size:clamp(30px,4.6vw,50px);line-height:1.15;font-weight:900;margin:0 0 16px;max-width:19em;text-wrap:balance}
+h2{font-size:clamp(23px,2.6vw,31px);line-height:1.25;font-weight:900;margin:0 0 14px;text-wrap:balance}
+h3{font-size:19px;margin:34px 0 10px;font-weight:700}
+p{max-width:46em;margin:0 0 14px}.top p{font-size:17px;opacity:.93}
+.hero{display:block;width:100%;height:auto;margin-top:26px;aspect-ratio:3/1;object-fit:cover}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:18px 28px;margin:0 0 30px}
+.figs b{display:block;font-size:clamp(34px,4.6vw,52px);line-height:1.05;font-weight:900}.figs span{color:var(--dim);font-size:15px}
+.bar{display:grid;grid-template-columns:9.5em 1fr 9em;gap:14px;align-items:center;padding:9px 0;border-top:1px solid var(--rule)}
+.bar i{display:flex;height:26px;background:var(--soft)}.bar u{display:grid;place-items:center;color:var(--onbar);font:700 14px/1 inherit;text-decoration:none}
+.A{background:var(--a)}.B{background:var(--b)}.C{background:var(--c)}.bar em{font-style:normal;color:var(--dim);font-size:14px;text-align:right}
+.key{display:flex;flex-wrap:wrap;gap:6px 22px;margin:0 0 12px;font-size:15px}.key s{display:inline-block;width:14px;height:14px;margin-right:7px;vertical-align:-1px}
+.soft{background:var(--soft)}.three{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:26px 36px}
+.three h3{margin-top:0}ul,ol{max-width:48em;padding-left:1.3em;margin:0 0 14px}li{margin:6px 0}
+nav{display:flex;gap:8px;overflow-x:auto;padding:2px 0 14px;margin:0 0 6px}nav button{flex:none;min-height:44px;padding:0 16px;border:1px solid var(--rule);background:var(--bg);color:var(--ink);font:500 15px/1 inherit;font-family:inherit;border-radius:3px;cursor:pointer}
+nav button[aria-pressed=true]{background:var(--band);color:var(--on);border-color:var(--band)}button:focus-visible,a:focus-visible{outline:3px solid var(--b);outline-offset:2px}
+.item{padding:20px 0 24px;border-top:1px solid var(--rule)}.item header{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}
+.item strong{font-size:18px}.g{color:var(--onbar);font-weight:700;font-size:14px;line-height:1;padding:6px 9px;border-radius:2px}
+.item small{color:var(--dim);font-size:14px}.item p{margin:4px 0 10px;font-size:15px}
+.strip{aspect-ratio:3/1;background-size:100% auto;background-repeat:no-repeat;width:100%}
+.cap{display:grid;grid-template-columns:repeat(3,1fr);color:var(--dim);font-size:13px;margin-top:4px}
+.tw{overflow-x:auto;margin:0 0 14px}table{border-collapse:collapse;width:100%;min-width:640px;font-size:15px;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:10px 14px 10px 0;border-top:1px solid var(--rule)}th{border-top:0;color:var(--dim);font-weight:500}td:first-child{font-weight:500}
+a{color:inherit}@media(max-width:600px){.bar{grid-template-columns:1fr auto}.bar i{grid-column:1/-1;grid-row:2}.cap{font-size:13px}}
+</style></head><body>
+<!--TOP-->
+<section class="band"><div class="in">
+<h2 id="all">逐张看结果</h2>
+<p>每行三张图：左边是原图，黄框是选中的区域；中间是四角交汇处，原始大小，专门看接缝；右边是 5×5 平铺，看远处有没有格子。</p>
+<nav id="tabs" aria-label="按材质筛选"></nav><div id="list"></div>
+</div></section>
+<!--BOTTOM-->
+<script>{
+const D=/*DATA*/;
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const count=(L,g)=>L.filter(x=>x.grade===g).length;
+const bars=document.getElementById('bars');
+if(bars)bars.innerHTML=D.map(g=>{const n=g.items.length;return `<div class="bar"><span>${esc(g.name)}</span><i role="img" aria-label="A ${count(g.items,'A')}，B ${count(g.items,'B')}，C ${count(g.items,'C')}">${['A','B','C'].map(k=>{const c=count(g.items,k);return c?`<u class="${k}" style="width:${c/n*100}%">${c}</u>`:''}).join('')}</i><em>直接可用 ${count(g.items,'A')}/${n}</em></div>`}).join('');
+const list=document.getElementById('list'),tabs=document.getElementById('tabs');
+const show=k=>{
+ for(const b of tabs.children)b.setAttribute('aria-pressed',b.dataset.k===String(k));
+ const G=k==='C'?D.map(g=>({...g,items:g.items.map((x,i)=>({...x,i,n:g.items.length})).filter(x=>x.grade!=='A')})):[{...D[k],items:D[k].items.map((x,i)=>({...x,i,n:D[k].items.length}))}];
+ list.innerHTML=G.filter(g=>g.items.length).map(g=>g.items.map(x=>`<article class="item"><header><span class="g ${x.grade}">${x.grade}</span><strong>${esc(x.name)}</strong><small>${esc(x.facts)}</small></header>${x.note?`<p>${esc(x.note)}</p>`:''}<div class="strip" role="img" aria-label="${esc(x.name)}：原图选区、四角交汇处、5×5 平铺" style="background-image:url(${g.file});background-position:0 ${x.n>1?x.i/(x.n-1)*100:0}%"></div><div class="cap"><span>原图和选区</span><span>四角交汇处 1:1</span><span>5×5 平铺</span></div></article>`).join('')).join('');
+};
+tabs.innerHTML=D.map((g,i)=>`<button type="button" data-k="${i}">${esc(g.name)} ${g.items.length}</button>`).join('')+'<button type="button" data-k="C">只看 B 和 C</button>';
+tabs.addEventListener('click',e=>{const b=e.target.closest('button');if(b)show(b.dataset.k==='C'?'C':+b.dataset.k)});
+show(0);
+}</script></body></html>

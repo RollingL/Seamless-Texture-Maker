@@ -1,0 +1,19 @@
+﻿文件,材质,分组,路线,可用区域,每毫米像素,标定来源,最短孔距毫米,采集方式
+holdout/leather-brown-creased-glossy-photo-01.jpg,"Glossy brown leather (site says leather), fine pebble grain ",皮革,,"60,60,3830,2530",,,,照片
+holdout/leatherette-tan-soft-crease-photo-02.jpg,"Tan faux leather, shallow long creases",皮革,,"40,40,3850,2550",,,,照片
+holdout/leather-white-hairpore-scan-03.jpg,"Off-white (greenish grey in the map) leather, fine grain wit",皮革,,"180,1680,3700,3610",13.653,来源网站标注的实际尺寸,,扫描
+holdout/leather-darkred-scan-04.jpg,"Dark red leather, very fine grain, cloudy tone, scattered li",皮革,,"130,1360,2510,3430",13.653,来源网站标注的实际尺寸,,扫描
+holdout/leather-cognac-aged-scan-05.jpg,"Aged cognac upholstery leather, crackle grain and pale creas",皮革,,"1970,2460,3680,3940",8.192,来源网站标注的实际尺寸,,扫描
+holdout/knit-diamond-grey-photo-06.jpg,Grey knit fabric with a raised diamond pattern,织物,,"50,50,3840,2545",,,,照片
+holdout/denim-blue-photo-07.jpg,"Blue denim, close-up twill with loose fibres",织物,,"30,30,2370,1570",,,,照片
+holdout/fabric-striped-wavy-photo-08.jpg,"White cotton-like woven cloth with thin dark stripes, pucker",织物,,"950,80,4100,2700",,,,照片
+holdout/wool-boucle-check-scan-09.jpg,"Wool boucle, black/cream glen check with yellow and pink yar",织物,,"610,730,3480,4290",13.012,来源网站标注的实际尺寸,,扫描
+holdout/jacquard-burgundy-quatrefoil-scan-10.jpg,"Burgundy jacquard, small woven quatrefoil pattern on satin g",织物,,"580,640,3450,3545",14.622,来源网站标注的实际尺寸,,扫描
+holdout/perforated-black-grille-photo-11.jpg,"Black painted perforated steel (computer case top), round ho",打孔,,"40,20,3850,2420",,,,照片
+holdout/embossed-tufted-grey-photo-12.jpg,"Grey ribbed knit upholstery, tufted: regular grid of round p",压纹,,"40,60,3460,2530",,,,照片
+holdout/floor-tiles-terracotta-octagon-scan-13.jpg,Terracotta floor tiles with small black square insets,场景,,"610,560,3480,3430",1.904,来源网站标注的实际尺寸,,扫描
+holdout/brick-wall-bluegrey-photo-14.jpg,"Blue-grey brick wall, running bond, light grey mortar",场景,,"60,40,3830,2540",,,,照片
+holdout/stone-wall-sandstone-strips-photo-15.jpg,"Red sandstone wall, long thin strips of mixed length and hei",场景,,"20,20,2380,1580",,,,照片
+holdout/stone-tiles-veined-grey-rust-scan-16.jpg,"Polished veined stone tiles, dark/light grey with white vein",场景,,"640,590,3510,3460",4.404,来源网站标注的实际尺寸,,扫描
+holdout/plaster-wall-trowelled-photo-17.jpg,"Painted stucco/plaster wall, trowel ridges and rough patches",场景,,"40,40,3850,2550",,,,照片
+holdout/concrete-damp-blotchy-photo-18.jpg,"Old damp concrete retaining wall, large brown and grey blotc",场景,,"60,60,3830,2530",,,,照片

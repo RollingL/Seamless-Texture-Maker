@@ -1,1 +1,40 @@
-# Seamless-Texture-Maker
+# Seamless-Texture-Maker：离线无缝贴图工具
+
+把材质照片做成能无缝平铺的颜色贴图，给 VRED 等软件使用。全部在本机计算，不联网，没有使用统计。
+
+现在完成了第 0 步（算法验证）：69 张真实样张里，40 张自动处理后就能用，加上换区域、改参数后共 53 张能用。逐张等级见 `results/预评.csv`。
+
+## 运行
+
+```bash
+pip install numpy scipy opencv-python-headless tifffile pillow imagecodecs
+python -m seamless 照片文件夹 -o 结果文件夹 -j 2
+```
+
+照片文件夹里可以放 `样张清单.csv`，列名见 `tools/windows/使用说明.txt`。
+
+## 三条路线
+
+| 路线 | 适用 | 做法 |
+| --- | --- | --- |
+| 规则 | 织物、碳纤维、冲孔板 | 找出重复向量，拉直变形，取整数个重复，再找看不见的接缝 |
+| 混合 | 打孔皮革、砖墙 | 同上；接缝绕开孔，或者沿着砖缝走 |
+| 随机 | 皮革、麂皮、石材、木纹 | 挑一块首尾最像、内部最均匀的区域，再找接缝；木纹会先摆正，再让两边的纹路逐条对上，一条条错开着接 |
+
+不填路线时由程序自动判断。
+
+## 目录
+
+- `seamless/`：程序。`pipeline.py` 是主流程，`lattice.py` 测重复规律和变形，`align.py` 做接缝处对齐，`seam.py` 找接缝，`lighting.py` 匀光
+- `tests/`：`python -m pytest -q -n 4`；测试时会禁止一切网络连接
+- `tools/`：半真实样张、第一轮清单、Windows 打包、VRED 检查包、结果网页
+- `samples/`：样张来源核对表（`sources*.csv` 里有授权和出处）和处理清单。图片本身没有放进仓库
+- `results/`：结果。仓库里只有评分表和报告文字，贴图没有放进来。`第一轮`、`盲测` 是自动处理的原始结果；`调整后`、`盲测调整后`（以及带 2 的）是只改区域和参数后的结果；`预评.csv` 是预评等级
+- `交付/`：VRED 尺寸检查包、Windows 试用版。只在本机，不在仓库里
+
+这是公开仓库：不要把涉密的材质照片、结果图或工程文件放进来。`.gitignore` 已经挡住了图片和 `工程/` 文件夹。
+
+## 打包
+
+`tools/build_windows.py 下载目录 输出目录`。下载目录里放 `python-3.13.x-embed-amd64.zip`，和 `wheels/` 里各个 `win_amd64` 的 whl。
+只在 Linux 的 Wine 里试跑过，还没有在真的 Windows 上验证。
