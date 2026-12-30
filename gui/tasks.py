@@ -156,7 +156,10 @@ class Job(QObject):
         self.process.readyReadStandardOutput.connect(self._read)
         self.process.finished.connect(self._finished)
         self.process.errorOccurred.connect(self._broken)
-        self.process.start(sys.executable, ["-m", "seamless.worker", str(job)])
+        exe = Path(sys.executable)
+        if exe.name.lower() == "pythonw.exe":                 # 便携包里界面用 pythonw 启动，它没有标准输出
+            exe = exe.with_name("python.exe")
+        self.process.start(str(exe), ["-m", "seamless.worker", str(job)])
 
     def _read(self):
         self.buffer += bytes(self.process.readAllStandardOutput())

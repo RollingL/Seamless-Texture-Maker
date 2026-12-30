@@ -13,6 +13,8 @@ results/*
 *.jpg
 *.jpeg
 *.zip
+*.seamless
+!gui/*.png
 !tests/**/*.png
 # 临时文件
 __pycache__/

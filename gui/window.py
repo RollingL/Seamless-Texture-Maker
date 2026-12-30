@@ -499,7 +499,7 @@ class Window(QMainWindow):
         b = QMessageBox(QMessageBox.Icon.NoIcon, "关于", f"无缝贴图工具 {__version__}\n\n"
                         "全部在这台电脑上计算：不联网，不上传，没有使用统计。\n\n"
                         "用到的开源组件：Qt / PySide6（LGPL v3）、OpenCV、NumPy、SciPy、tifffile、Pillow、imagecodecs、Little CMS。"
-                        "授权文件在软件文件夹的“授权”里。", QMessageBox.StandardButton.NoButton, self)
+                        "授权文件在软件文件夹的“程序\\许可”里。", QMessageBox.StandardButton.NoButton, self)
         b.addButton("好", QMessageBox.ButtonRole.AcceptRole)
         b.exec()
 

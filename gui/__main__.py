@@ -26,7 +26,7 @@ def _on_crash(app_folder):
 
 
 def main(argv=None):
-    from PySide6.QtCore import QLibraryInfo, QLocale, QStandardPaths, QTranslator
+    from PySide6.QtCore import QLibraryInfo, QStandardPaths, QTranslator
     from PySide6.QtWidgets import QApplication
     from . import theme
     from .window import Window
@@ -36,11 +36,13 @@ def main(argv=None):
     folder = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericConfigLocation)) / "SeamlessTexture"
     sys.excepthook = _on_crash(folder)
     words = QTranslator(app)                                 # 打开、保存对话框里的英文换成中文
-    if words.load(QLocale(QLocale.Language.Chinese), "qtbase", "_", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+    if words.load("qtbase_zh_CN", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
         app.installTranslator(words)
     theme.apply(app)
     w = Window()
-    w.resize(1500, 900)
+    room = app.primaryScreen().availableGeometry()
+    w.resize(min(1600, room.width() - 60), min(1000, room.height() - 80))
+    w.move(room.center() - w.rect().center())
     w.show()
     if len(argv) > 1:
         w.open(argv[1])

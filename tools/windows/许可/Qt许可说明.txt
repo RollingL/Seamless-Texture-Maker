@@ -1,0 +1,11 @@
+本软件的界面使用 Qt 6.12.1 和 PySide6 6.12.1（含 shiboken6），按 GNU LGPL 第 3 版使用。
+Copyright (C) The Qt Company Ltd. and other contributors.
+
+- 这些文件来自 PyPI 上的官方安装包 PySide6_Essentials 6.12.1 和 shiboken6 6.12.1，没有修改，只是去掉了用不到的部分。
+- 许可全文：同一文件夹里的 LGPL-3.0.txt 和 GPL-3.0.txt；Qt 内含的第三方代码见“Qt第三方许可.txt”。
+- 你可以换成自己编译或修改过的 Qt：替换“程序\Lib\site-packages\PySide6”和“shiboken6”里的同名文件即可，
+  需要与 6.12 版接口兼容。允许为调试这种修改而做反向工程。
+- 对应的完整源代码在 https://download.qt.io/official_releases/ ：
+    qtbase、qtsvg、qttranslations 6.12.1（qt/6.12/6.12.1/submodules/）
+    pyside-setup 6.12.1（QtForPython/pyside6/）
+  如果以后把本软件公开发布给别人下载，要把这四个源码包放在同一个下载页面。
