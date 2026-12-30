@@ -115,6 +115,44 @@ def _smooth_ratio(a, b, protect, sigma, closed=False):
     return np.clip(r, 0.7, 1.43)
 
 
+def _match_detail(a, b, protect, sigma, ramp, closed=False):
+    """两侧的清晰度、颗粒强弱不同时，在整个重叠带里平缓过渡，避免一边清楚一边模糊的硬边。
+
+    按细、中两档分别比较纹理强弱，再各自向对方靠拢；差别在一成以内的不动，保留原始像素。
+    a 是右侧多出来的部分，b 是左侧，都是线性光；ramp 为 0 处全用 a，为 1 处全用 b。
+    """
+    if closed:
+        n = min(a.shape[0], int(3 * sigma) + 16)
+        wrap = lambda v: None if v is None else np.concatenate([v[-n:], v, v[:n]])
+        a, b = _match_detail(wrap(a), wrap(b), wrap(protect), sigma, ramp)
+        return a[n:-n], b[n:-n]
+    keep = np.ones(a.shape[:2], np.float32) if protect is None else (protect < 0.1).astype(np.float32)
+    f = max(1, int(sigma // 4))
+    size = (max(1, a.shape[1] // f), max(1, a.shape[0] // f))
+
+    def low(v):
+        return cv2.GaussianBlur(cv2.resize(v, size, interpolation=cv2.INTER_AREA), (0, 0), sigma / f,
+                                borderType=cv2.BORDER_REFLECT)
+    weight = low(keep) + 1e-4
+    layers = []
+    for v in (a, b):
+        fine, mid = cv2.GaussianBlur(v, (0, 0), 1.2), cv2.GaussianBlur(v, (0, 0), 5.0)
+        base = mid.mean(axis=2) + 1e-3
+        parts = (v - fine, fine - mid)
+        layers.append((mid, parts, [low(np.abs(p.mean(axis=2)) / base * keep) / weight + 2e-3 for p in parts]))
+    (ma, pa, ea), (mb, pb, eb) = layers
+    if max(float(np.abs(np.log(x / y)).max()) for x, y in zip(ea, eb)) < 0.1:
+        return a, b
+    oa, ob = ma, mb
+    for x, y, ka, kb in zip(pa, pb, ea, eb):
+        q = np.log(ka / kb)
+        q = np.sign(q) * np.maximum(np.abs(q) - 0.1, 0)
+        q = cv2.resize(q, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_LINEAR)
+        oa = oa + x * np.exp(np.clip(-ramp * q, -1.1, 0.45))[..., None]
+        ob = ob + y * np.exp(np.clip((1 - ramp) * q, -1.1, 0.45))[..., None]
+    return np.maximum(oa, 0), np.maximum(ob, 0)
+
+
 def _fibres(cost, length, seed=7):
     """木纹这类材质顺着纹路错开拼接：把接缝分成高低不等的细条，每条各自找差别小的位置。
 
@@ -209,6 +247,7 @@ def join(img, size, band, protect=None, closed=False, feather=1.0, fibres=False)
     ratio = _smooth_ratio(right, left, prot, band / 2.5, closed)    # right / left，只取大范围的差
     r2 = right * ratio ** (-ramp)
     l2 = left * ratio ** (1 - ramp)
+    r2, l2 = _match_detail(r2, l2, prot, band / 2.5, ramp[..., 0], closed)
     soft = soft[..., None]
     out = img[:, :size].copy()
     out[:, :band] = _keep_contrast(r2, l2, soft) if fibres else r2 * (1 - soft) + l2 * soft

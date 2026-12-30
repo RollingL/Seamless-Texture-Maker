@@ -35,7 +35,9 @@ def options_from_row(row, folder):
     """把清单里的一行（中文列名）变成处理选项。空格子用默认值。"""
     g = lambda k: str(row.get(k) or "").strip()
     opt = Options(route=g("路线") or "自动")
-    if g("可用区域"):
+    if g("可用区域") in ("整张", "全部"):
+        opt.whole = True
+    elif g("可用区域"):
         opt.usable = tuple(_numbers(g("可用区域"), 4, "可用区域"))
     if g("四角"):
         v = _numbers(g("四角"), 8, "四角")
@@ -51,6 +53,9 @@ def options_from_row(row, folder):
     if g("每毫米像素"):
         opt.px_per_mm = _one_number(g("每毫米像素"), "每毫米像素", 0.01, 2000)
         opt.scale_source = g("标定来源")
+    if g("量长度"):
+        opt.ruler = tuple(_numbers(g("量长度"), 4, "量长度"))
+        opt.ruler_mm = _one_number(g("量长度毫米"), "量长度毫米", 0.01, 100000)
     if g("最短孔距毫米"):
         opt.period_mm = _one_number(g("最短孔距毫米"), "最短孔距毫米", 0.01, 10000)
     if g("光照强度"):
@@ -76,6 +81,24 @@ def _split(before, after, size):
     return v
 
 
+def make_record(photo, opt, res, tile_name, bits=16):
+    """贴图旁边那份 JSON 的内容。命令行和界面共用。"""
+    return {
+        "贴图": tile_name,
+        "像素": res.info["像素"], "毫米": res.info["毫米"], "每毫米像素": res.info["每毫米像素"],
+        "标定": res.info["标定"], "路线": res.route,
+        "纹理方向": "贴图横向对应照片里的 %.2f° 方向" % res.info["选区"].get("贴图横向在照片里的倾斜角", 0.0),
+        "颜色": {"编码": "sRGB", "位深": bits, "原图颜色配置": photo.color.get("名称"),
+               "换算": photo.color.get("方式", "没有配置，按 sRGB 读取")},
+        "原图": {"文件": photo.path.name, "像素": list(photo.size), "位深": photo.bits, "SHA256": photo.sha256},
+        "处理参数": {k: v for k, v in vars(opt).items() if v not in (None, "", False)},
+        "测量结果": {k: v for k, v in res.info.items()
+                 if k not in ("像素", "毫米", "每毫米像素", "标定", "路线")},
+        "提醒": photo.notes + res.warnings,
+        "软件版本": __version__, "处理时间": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
 def run(path, out_dir, row=None, folder=None):
     path, out_dir = Path(path), Path(out_dir)
     row = row or {}
@@ -89,21 +112,8 @@ def run(path, out_dir, row=None, folder=None):
     name = row.get("样本编号") or path.stem
     tile_file = out_dir / f"{name}_无缝.png"
     with timer.step("写入贴图"):
-        imageio.save(tile_file, res.tile, 16, photo.icc, photo.curve)
-    record = {
-        "贴图": tile_file.name,
-        "像素": res.info["像素"], "毫米": res.info["毫米"], "每毫米像素": res.info["每毫米像素"],
-        "标定": res.info["标定"], "路线": res.route,
-        "纹理方向": "贴图横向对应照片里的 %.2f° 方向" % res.info["选区"].get("贴图横向在照片里的倾斜角", 0.0),
-        "颜色": {"编码": "sRGB" if not photo.icc or "srgb" in photo.icc_name.lower() else photo.icc_name,
-               "位深": 16, "内嵌颜色配置": photo.icc_name or None},
-        "原图": {"文件": path.name, "像素": list(photo.size), "位深": photo.bits, "SHA256": photo.sha256},
-        "处理参数": {k: v for k, v in vars(opt).items() if v not in (None, "", False)},
-        "测量结果": {k: v for k, v in res.info.items()
-                 if k not in ("像素", "毫米", "每毫米像素", "标定", "路线")},
-        "提醒": photo.notes + res.warnings,
-        "软件版本": __version__, "处理时间": datetime.now().isoformat(timespec="seconds"),
-    }
+        imageio.save(tile_file, res.tile, 16)
+    record = make_record(photo, opt, res, tile_file.name)
     # 贴图和 JSON 是交付内容；预览只供检查，单独计时
     side = Timer()
     with side.step("预览"):

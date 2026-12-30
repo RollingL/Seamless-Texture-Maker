@@ -127,7 +127,7 @@ def test_grey_profile_becomes_plain_srgb(tmp_path):
     icc = bytes(head) + struct.pack(">I", 1) + struct.pack(">4sII", b"kTRC", 144, len(curve)) + curve
     Image.fromarray(np.full((300, 300), 128, np.uint8)).save(tmp_path / "g.png", icc_profile=icc)
     p = imageio.load(tmp_path / "g.png")
-    assert p.icc is None and abs(p.rgb[0, 0, 0] - (128 / 255) ** 2.2) < 0.002
+    assert not p.color and abs(p.rgb[0, 0, 0] - (128 / 255) ** 2.2) < 0.002
 
 
 def test_line_breaks_inside_cells_are_kept(tmp_path):

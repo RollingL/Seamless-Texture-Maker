@@ -30,11 +30,16 @@ def peak_memory_bytes():
 
 
 class Timer:
-    def __init__(self):
+    """记录各步耗时。on_step 会在每一步开始时收到步骤名，界面用它显示进度。"""
+
+    def __init__(self, on_step=None):
         self.steps = {}
+        self.on_step = on_step
 
     @contextmanager
     def step(self, name):
+        if self.on_step:
+            self.on_step(name)
         t = time.perf_counter()
         try:
             yield

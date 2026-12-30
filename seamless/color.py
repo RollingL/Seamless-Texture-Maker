@@ -20,13 +20,13 @@ def decode_table(bits):
     return srgb_to_linear(np.arange(n, dtype=np.float64) / (n - 1)).astype(np.float32)
 
 
-def encode(linear, bits, curve=None):
-    """线性光 → 整数像素值，按行分块以控制内存。curve 给定时用它的反函数代替 sRGB 曲线。"""
+def encode(linear, bits):
+    """线性光 → 整数像素值，按行分块以控制内存。"""
     peak = (1 << bits) - 1
     out = np.empty(linear.shape, np.uint8 if bits == 8 else np.uint16)
     for y in range(0, linear.shape[0], 512):
         part = np.clip(linear[y:y + 512], 0, 1).astype(np.float64)
-        part = linear_to_srgb(part) if curve is None else np.interp(part, curve, np.linspace(0, 1, len(curve)))
+        part = linear_to_srgb(part)
         out[y:y + 512] = np.round(part * peak)
     return out
 

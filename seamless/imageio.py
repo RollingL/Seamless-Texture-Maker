@@ -1,26 +1,28 @@
-"""图像读写：8/16 位 PNG、TIFF（读取时也接受 JPEG），识别颜色配置（ICC）。
+"""图像读写：8/16 位 PNG、TIFF（读取时也接受 JPEG）。带颜色配置（ICC）的先换算成 sRGB。
 
-内部统一用 32 位浮点的线性光 RGB。写出 16 位文件时不经过 8 位。
+内部统一用 32 位浮点的线性光 RGB。写出的都是 sRGB，并带上标准的 sRGB 配置，别的软件不用猜。
 """
 from __future__ import annotations
 
 import hashlib
-import io
 import struct
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
+import imagecodecs
 import numpy as np
 import tifffile
-from PIL import Image, ImageCms
+from PIL import Image
 
 from .color import decode_table, encode
+from .icc import gray_table, to_srgb
 
 Image.MAX_IMAGE_PIXELS = None          # 允许导入超过 8K 的原图
 MAX_PIXELS = 400_000_000               # 约 20000×20000，防止误开超大文件把内存占满
 READABLE = {".png", ".tif", ".tiff", ".jpg", ".jpeg"}
+SRGB = imagecodecs.cms_profile("srgb")  # 写进每张贴图的标准 sRGB 配置，588 字节
 
 
 @dataclass
@@ -28,52 +30,13 @@ class Photo:
     path: Path
     rgb: np.ndarray                    # 线性光 RGB，float32
     bits: int
-    icc: bytes | None
-    icc_name: str                      # 配置文件里写的名字；没有则为空
     sha256: str
     notes: list[str] = field(default_factory=list)
-    curve: np.ndarray | None = None    # 颜色配置自带的明暗曲线（65536 点）；None 表示用标准 sRGB 曲线
+    color: dict = field(default_factory=dict)       # 原来的颜色配置和换算办法；没有配置则为空
 
     @property
     def size(self):
         return self.rgb.shape[1], self.rgb.shape[0]
-
-
-def _icc_name(icc):
-    try:
-        prof = ImageCms.ImageCmsProfile(io.BytesIO(icc))
-        return ImageCms.getProfileDescription(prof).strip().replace("\x00", "")
-    except Exception:
-        return "无法识别的配置"
-
-
-def _icc_curve(icc):
-    """读出颜色配置里“编码值 → 线性光”的曲线，返回 65536 点的表；读不懂时返回 None。"""
-    x = np.arange(65536) / 65535.0
-    try:
-        for i in range(struct.unpack(">I", icc[128:132])[0]):
-            sig, off, size = struct.unpack(">4sII", icc[132 + 12 * i:144 + 12 * i])
-            if sig not in (b"kTRC", b"gTRC"):
-                continue
-            t = icc[off:off + size]
-            if t[:4] == b"curv":
-                n = struct.unpack(">I", t[8:12])[0]
-                if n == 0:
-                    return x
-                v = np.frombuffer(t[12:12 + 2 * n], ">u2").astype(float)
-                return x ** (v[0] / 256) if n == 1 else np.interp(x, np.linspace(0, 1, n), v / 65535)
-            if t[:4] == b"para":
-                kind = struct.unpack(">H", t[8:10])[0]
-                n = (1, 3, 4, 5, 7)[kind]
-                g, a, b, c, d, e, f = [*(v / 65536 for v in struct.unpack(f">{n}i", t[12:12 + 4 * n])), *[0] * 7][:7]
-                if kind == 0:
-                    return x ** g
-                if kind in (1, 2):                      # 分界点在 -b/a，常数项是 c
-                    return np.where(x >= -b / a, np.maximum(a * x + b, 0) ** g, 0) + (c if kind == 2 else 0)
-                return np.where(x >= d, np.maximum(a * x + b, 0) ** g + e, c * x + f)
-    except (struct.error, ZeroDivisionError, IndexError, ValueError):
-        pass
-    return None
 
 
 def _orient(a, code):
@@ -146,32 +109,31 @@ def load(path) -> Photo:
     bits = 8 if a.dtype == np.uint8 else 16
     if path.suffix.lower() in (".jpg", ".jpeg"):
         notes.append("输入是 JPEG（有压缩损失），建议以后用 16 位 TIFF")
-    name = _icc_name(icc) if icc else ""
-    had_profile = bool(icc)
-    curve = _icc_curve(icc) if icc else None
-    table = decode_table(bits)
-    if curve is not None:
-        curve = np.maximum.accumulate(np.clip(curve, 0, 1)).astype(np.float64)
-        # 和标准曲线只差一点点时按 sRGB 处理，否则用它自己的曲线，匀光才不会偏色
-        if np.abs(np.cbrt(curve) - np.cbrt(decode_table(16))).max() < 0.02 or np.any(np.diff(curve[256:]) <= 0):
-            curve = None
+    rgb, color = None, {}
+    kind = icc[16:20] if icc else b""
+    if kind == b"RGB ":
+        try:
+            rgb, color = to_srgb(a, icc)
+        except ValueError as e:
+            notes.append(f"{e}，已按 sRGB 处理")
         else:
-            table = curve[np.arange(1 << bits) * (65535 // ((1 << bits) - 1))].astype(np.float32)
-    if icc and icc[16:20] == b"GRAY":
-        # 灰度配置放进彩色文件里别的软件读不了；曲线已经用来换算，输出改成标准 sRGB
-        notes.append(f"输入带灰度颜色配置“{name}”，已换算成 sRGB 输出")
-        icc, name, curve = None, "", None
-    elif icc and icc[16:20] != b"RGB ":
-        notes.append(f"文件里的颜色配置“{name}”不是给 RGB 图片用的，已忽略，按 sRGB 处理")
-        icc, name, curve = None, "", None
-    if icc and "srgb" not in name.lower():
-        notes.append(f"颜色配置是“{name}”，不是 sRGB。第 0 步不做转换，原样带到输出文件里；"
-                     "在 VRED 里打开“使用 ICC 配置文件”即可正确显示")
-    elif not icc and not had_profile:
+            if not color["是sRGB"]:
+                notes.append(f"照片的颜色配置是“{color['名称']}”，已换算成 sRGB")
+            if color["超出比例"] > 0.001:
+                notes.append(f"有 {color['超出比例']:.1%} 的地方颜色太鲜艳，超出 sRGB 能表示的范围，会略微变淡")
+    elif kind == b"GRAY":
+        table = gray_table(icc, bits)
+        if table is not None:
+            rgb = table[a]
+            notes.append("照片带灰度颜色配置，已换算成 sRGB")
+    elif icc:
+        notes.append("文件里的颜色配置不是给 RGB 图片用的，已忽略，按 sRGB 处理")
+    else:
         notes.append("图片没有颜色配置，按 sRGB 处理")
-    rgb = table[a]
+    if rgb is None:
+        rgb = decode_table(bits)[a]
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    return Photo(path, rgb, bits, icc, name, digest, notes, curve)
+    return Photo(path, rgb, bits, digest, notes, color)
 
 
 def _png_with_icc(png, icc):
@@ -182,20 +144,35 @@ def _png_with_icc(png, icc):
     return png[:33] + chunk + png[33:]            # 8 字节签名 + 25 字节 IHDR
 
 
-def save(path, linear, bits=16, icc=None, curve=None):
-    """把线性光 RGB 存成 PNG 或 TIFF，返回写出的整数像素。curve 是读取时用的明暗曲线。"""
+def save(path, linear, bits=16):
+    """把线性光 RGB 存成 sRGB 的 PNG 或 TIFF，返回写出的整数像素。"""
+    a = encode(linear, bits)
+    write(path, a)
+    return a
+
+
+def write(path, a):
+    """把 sRGB 整数像素（8 或 16 位）写成 PNG 或 TIFF。"""
     path = Path(path)
-    a = encode(linear, bits, curve)
     if path.suffix.lower() in (".tif", ".tiff"):
         tifffile.imwrite(path, a, photometric="rgb", compression="deflate", predictor=True,
-                         iccprofile=icc)
+                         iccprofile=SRGB)
     else:
         ok, buf = cv2.imencode(".png", a[:, :, ::-1], [cv2.IMWRITE_PNG_COMPRESSION, 3])
         if not ok:
             raise OSError("PNG 编码失败")
         data = buf.tobytes()
-        path.write_bytes(_png_with_icc(data, icc) if icc else data)
-    return a
+        path.write_bytes(_png_with_icc(data, SRGB))
+
+
+def read_dpi(path):
+    """文件里写的分辨率（dpi）。平板扫描仪会如实写上；相机写的数没有意义。没有就返回 None。"""
+    try:
+        with Image.open(path) as im:
+            x = float(im.info.get("dpi", (0, 0))[0])
+    except (OSError, ValueError, TypeError, ZeroDivisionError):
+        return None
+    return round(x, 2) if x >= 1 else None
 
 
 def save_preview(path, display_rgb, quality=88):

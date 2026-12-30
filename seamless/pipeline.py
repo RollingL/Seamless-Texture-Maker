@@ -1,19 +1,21 @@
 """一张样品的完整处理：光照 → 测周期 → 拉直选区 → 一次重采样 → 接缝 → 检查。"""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
 from scipy.interpolate import RectBivariateSpline
 
 from . import lattice as lat
-from . import align, lighting, metrics, seam
+from .color import LUMA
+from . import align, lighting, metrics, region, seam
 from .perf import Timer
 
 MAX_SIDE = 8192
 FINE_PATTERN = 12          # 重复间距小于这么多像素的细密织纹，当作随机纹理找接缝就够了
 GRAIN = 0.55               # 纹路一致程度超过这个值，就当作木纹这类有走向的材质
+CALM = 0.012               # 扫描件大范围明暗起伏在这个比例以内，平铺后看不出格子，原样保留
 LINE_GUIDE = 0.03          # 接缝走在砖面上而不是砖缝里的附加代价
 ROUTES = {"规则", "混合", "随机", "自动"}
 
@@ -21,18 +23,21 @@ ROUTES = {"规则", "混合", "随机", "自动"}
 @dataclass
 class Options:
     route: str = "自动"
-    usable: tuple | None = None          # 可用区域 (x0, y0, x1, y1)，原图像素
+    usable: tuple | None = None          # 可用区域 (x0, y0, x1, y1)，原图像素；不填时自动推荐
     corners: list | None = None          # 四点校正：矩形的四个角，左上起顺时针
     corner_size: tuple | None = None     # 该矩形的 (宽, 高)，毫米；或只有比例
     corner_is_mm: bool = False
     px_per_mm: float | None = None       # 原图每毫米像素数
     scale_source: str = ""               # 标定来源的说明
+    ruler: tuple | None = None           # 照片上一段已知长度的两个端点 (x0, y0, x1, y1)，原图像素
+    ruler_mm: float | None = None        # 这段的真实长度（毫米）
     period_mm: float | None = None       # 已知的最短孔距（毫米）
-    light: float | None = None           # 光照校正强度，0 为不校正；不填时照片用 1，扫描件和有灰卡的用 0
+    light: float | None = None           # 光照校正强度，0 为不校正；不填时照片用 1，扫描件和有灰卡的只在起伏大时轻轻调匀
     scanned: bool = False                # 扫描件：光线本来就均匀，明暗变化是材质自己的
     light_scale: float | None = None     # 分析范围，占可用区域短边的比例，默认 0.25
     light_limits: tuple = (0.5, 2.0)
-    tint: float = 0.0                    # 大范围偏色的校正强度，默认不开，保留天然色差
+    tint: float | None = None            # 大范围偏色的校正强度；不填时照片用 1，扫描件和有灰卡的跟匀光用同样的力度
+    whole: bool = False                  # 不自动推荐，直接用整张照片
     max_side: int = MAX_SIDE
     straighten: float = 1.6              # 测量变形时的平均窗口，单位是周期
 
@@ -49,6 +54,7 @@ class Result:
     polygon: np.ndarray                  # 选中的区域在原图里的轮廓
     gain: np.ndarray                     # 光照增益（缩小图）
     warnings: list = field(default_factory=list)
+    recipe: dict = field(default_factory=dict)      # 复现同一份几何和接缝要用的数据，存进工程文件
 
 
 class Plane:
@@ -114,6 +120,17 @@ class Plane:
                 raise ValueError("可用区域太小，至少要 200×200 像素")
             self.image = rgb[y0:y1, x0:x1]
             self.offset = np.array([x0, y0], float)
+        if opt.ruler and not (opt.corners and opt.corner_is_mm):
+            p = np.array(opt.ruler, float).reshape(2, 2)
+            if (p < -5).any() or (p[:, 0] > W + 5).any() or (p[:, 1] > H + 5).any():
+                raise ValueError(f"“量长度”的端点在照片外面。照片是 {W}×{H} 像素")
+            if self.homography is not None:                   # 四角只给了比例时，在摆正后的平面上量
+                p = np.c_[p, np.ones(2)] @ np.linalg.inv(self.homography).T
+                p = p[:, :2] / p[:, 2:]
+            length = float(np.linalg.norm(p[1] - p[0]))
+            if length < 20 or not opt.ruler_mm:
+                raise ValueError("“量长度”的两个点离得太近，或没有填这段的真实长度。请在照片上量一段尽量长的已知长度")
+            self.px_per_mm = length / opt.ruler_mm
 
     def to_photo(self, p):
         p = p + self.offset
@@ -150,8 +167,8 @@ def _resample(photo, nodes, step, shape):
     return out
 
 
-def _features(view):
-    """缩小图上每个位置的亮度、颜色和质感，用来判断两处画面像不像。
+def _features(view, sharp=None):
+    """缩小图上每个位置的亮度、颜色和质感，用来判断两处画面像不像。sharp 是在原始大小下量的细节强弱。
 
     质感包括纹理强弱、走向，以及是亮纹还是暗纹：同一块皮，迎光处是亮的褶、背光处是暗的褶，
     亮度调到一样以后拼在一起仍然看得出来。
@@ -170,18 +187,19 @@ def _features(view):
     gx, gy = (cv2.Sobel(low(lum, 1.0), cv2.CV_32F, k, 1 - k, ksize=3) for k in (1, 0))
     xx, yy, xy = low(gx * gx, 2 * sigma), low(gy * gy, 2 * sigma), low(gx * gy, 2 * sigma)
     total = xx + yy + 1e-5
+    more = [] if sharp is None else [0.12 * np.log(low(sharp) / level + 0.005)]
     return [lum, *tint, strength * 4, 0.12 * np.log(strength / level + 0.01),
-            0.06 * skew.astype(np.float32), 0.10 * (xx - yy) / total, 0.20 * xy / total]
+            0.06 * skew.astype(np.float32), 0.10 * (xx - yy) / total, 0.20 * xy / total, *more]
 
 
-def _choose_place(view, valid, sizes, bands, stride):
+def _choose_place(view, valid, sizes, bands, stride, sharp=None):
     """在缩小图上逐个尝试大小和位置，挑重叠带两侧最接近的。
 
     sizes 里是 (宽, 高, 面积得分)，单位为缩小图像素。返回 (分数, 宽, 高, x, y, 横带, 纵带)。
     """
     H, W = valid.shape
     bad = cv2.integral((~valid).astype(np.uint8), sdepth=cv2.CV_64F)
-    feats = _features(view)
+    feats = _features(view, sharp)
     cache = {}
 
     def box(I, y, x, h, w):
@@ -373,13 +391,17 @@ def _scale_spread(X, Y, s, ok):
     return float(hi / max(lo, 1e-12) - 1)
 
 
-def _random_plan(plane, opt, info, timer):
+def _random_plan(plane, opt, info, timer, least=0.40):
     """随机路线：在可用区域里挑大小和位置，让重叠带两侧尽量接近。"""
     with timer.step("选区"):
         h, w = plane.image.shape[:2]
         k = max(1.0, max(h, w) / 900)
         view = cv2.resize(plane.image, None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA)
         H, W = view.shape[:2]
+        sharp = np.empty((H, W), np.float32)            # 缩小图看不出虚焦，细节强弱要在原始大小下量
+        lum = np.sqrt(np.maximum(plane.image @ LUMA, 0))
+        cv2.resize(np.abs(lum - cv2.GaussianBlur(lum, (0, 0), 1.2)), (W, H), sharp, interpolation=cv2.INTER_AREA)
+        del lum
         angle, along = align.grain_direction(seam.display(view).mean(axis=2))
         turn = (angle + 45) % 90 - 45                  # 离横平竖直差多少度
         grain = None
@@ -397,13 +419,15 @@ def _random_plan(plane, opt, info, timer):
                 M = np.c_[R, mid - R @ mid]
                 view = cv2.warpAffine(view, M, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                                       borderMode=cv2.BORDER_REFLECT)
+                sharp = cv2.warpAffine(sharp, M, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                       borderMode=cv2.BORDER_REFLECT)
                 inside = cv2.warpAffine(np.ones((H, W), np.float32), M, (W, H),
                                         flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP) > 0.99
                 ok = inside & (cv2.warpAffine(ok.astype(np.float32), M, (W, H),
                                               flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP) > 0.5)
         sizes, bands = [], []
         # 照片明暗差别大时，宁可小一点也要均匀；木纹有醒目的山形纹，太小了一眼就看出重复
-        least = 0.55 if grain else 0.40
+        least = max(least, 0.55) if grain else least
         for fw in np.linspace(1.0, least, 16):
             for fh in np.linspace(1.0, least, 16):
                 bw = min(max(0.17 * w * fw, 48), 900, 0.3 * w * fw)
@@ -413,7 +437,8 @@ def _random_plan(plane, opt, info, timer):
                 sizes.append((int(tw / k), int(th / k), 0.8 * fw * fh))
                 bands.append((max(2, int(bw / k)), max(2, int(bh / k))))
         stride = max(1, min(H, W) // 100)
-        best = _choose_place(view, ok, sizes, bands, stride) or _choose_place(view, inside, sizes, bands, stride)
+        best = _choose_place(view, ok, sizes, bands, stride, sharp) \
+            or _choose_place(view, inside, sizes, bands, stride, sharp)
         size = (min(opt.max_side, int(best[1] * k)), min(opt.max_side, int(best[2] * k)))
         band = (int(best[5] * k), int(best[6] * k))
         ox = min(best[3] * k, w - size[0] - band[0] - 1)
@@ -538,62 +563,130 @@ def _find_holes(ext, plan, mean):
     return hole.astype(np.float32), guard.astype(np.float32), centre
 
 
-def process(photo, opt: Options, flat=None, timer=None) -> Result:
-    timer = timer or Timer()
-    if opt.route not in ROUTES:
-        raise ValueError(f"路线只能是 {'、'.join(sorted(ROUTES))}")
-    info, warnings = {}, []
-    rgb = photo
-    strength = opt.light if opt.light is not None else 0.0 if flat is not None or opt.scanned else 1.0
+def _use_area(opt, area, spread, rgb, info):
+    """采用推荐的区域。整张照片都均匀时不必裁。"""
+    H, W = rgb.shape[:2]
+    info["推荐区域"] = {"左上右下像素": [int(v) for v in area], "占照片": round((area[2] - area[0]) * (area[3] - area[1]) / (H * W), 2),
+                    "起伏分": spread}
+    return opt if area == (0, 0, W, H) else replace(opt, usable=area)
+
+
+def _light_plane(rgb, opt, strength, timer):
+    """取出要处理的平面，匀光、校正偏色。返回 (平面, 缩小的增益图, 分析范围像素, (匀光强度, 偏色强度))。
+
+    strength 是 None 时（扫描件）：天然的深浅尽量原样保留，只有起伏大到平铺会看出格子，才压到刚好看不出来。
+    """
+    tint = opt.tint
     with timer.step("光照校正"):
-        if flat is not None:
-            rgb = lighting.flat_field(rgb, flat)
-            info["平场校正"] = True
         plane = Plane(rgb, opt)
-        if plane.cropped:
-            warnings.append(f"填的可用区域超出了照片（照片是 {photo.shape[1]}×{photo.shape[0]} 像素），已裁到照片以内，请核对坐标")
         scale = (opt.light_scale or 0.25) * min(plane.image.shape[:2])
+        log_light = lighting.estimate_light(plane.image, scale) if strength is None or strength > 0 else None
+        if strength is None:
+            strength = float(np.clip(1 - CALM / max(float(log_light.std()), 1e-6), 0, 1))
+            strength = 0.0 if strength < 0.1 else round(strength, 2)
+            tint = strength if tint is None else tint
+        tint = tint or 0.0
         if strength > 0:
-            log_light = lighting.estimate_light(plane.image, scale)
             gain = lighting.gain_map(log_light, log_light.shape, strength, opt.light_limits)
             up = cv2.resize(gain, plane.image.shape[1::-1], interpolation=cv2.INTER_CUBIC)
             plane.image = plane.image * up[:, :, None]
-            del up
         else:
             gain = np.ones((8, 8), np.float32)
         lo, hi = opt.light_limits
         plane.usable = (gain < hi * 0.98) & (gain > lo * 1.02)
         gain = np.repeat(gain[..., None], 3, axis=2)
-        if opt.tint > 0:
-            t = lighting.tint_gain(plane.image, scale, opt.tint)
+        if tint > 0:
+            t = lighting.tint_gain(plane.image, scale, tint)
             plane.image = plane.image * cv2.resize(t, plane.image.shape[1::-1], interpolation=cv2.INTER_CUBIC)
             if gain.shape != t.shape:
                 gain = cv2.resize(gain, t.shape[1::-1], interpolation=cv2.INTER_LINEAR)
             gain = gain * t
+    return plane, gain, scale, (strength, tint)
+
+
+def _period(rgb):
+    """整张照片里花纹的重复间距（像素）。没有可靠的重复就返回 None。"""
+    try:
+        found = lat.detect(rgb)
+    except (lat.LatticeNotFound, np.linalg.LinAlgError):
+        return None
+    short, long = np.sort(np.linalg.norm(found.basis, axis=0))
+    return float(long) if lat.is_regular(found.strength, found.support) and short >= FINE_PATTERN else None
+
+
+def _try_lattice(plane, opt, info, warnings, timer):
+    """按规则或混合路线规划。返回 (方案, 没做成的原因)，两者只有一个不是 None。"""
+    kept = len(warnings)
+    try:
+        return _lattice_plan(plane, opt, info, warnings, timer), None
+    except (lat.LatticeNotFound, np.linalg.LinAlgError) as e:
+        del warnings[kept:]
+        e.seen = info.pop("周期", None)                       # 找到过重复花纹，只是没法对齐
+        info.pop("拉直前的变形像素", None)
+        return None, e
+
+
+def _without_lattice(e, opt, warnings):
+    """格子路线做不成：指定了路线，或花纹很明显，就停下来说清楚；否则改走随机路线。"""
+    if isinstance(e, np.linalg.LinAlgError):
+        if opt.route != "自动":
+            raise lat.LatticeNotFound("没有找到可靠的重复花纹，请把路线改成“随机”或“自动”") from None
+        return
+    if opt.route != "自动" or (e.seen or {}).get("明显程度", 0) > 0.35:
+        raise e
+    if e.seen:
+        warnings.append(f"照片里有重复花纹，但没法按格子对齐（{e}）。已改按随机纹理处理，花纹在接缝处可能对不上")
+
+
+def process(photo, opt: Options, flat=None, timer=None) -> Result:
+    timer = timer or Timer()
+    if opt.route not in ROUTES:
+        raise ValueError(f"路线只能是 {'、'.join(sorted(ROUTES))}")
+    info, warnings = {}, []
+    even = flat is None and not opt.scanned                       # 普通照片：光线不均匀，默认匀光、校正偏色
+    wish = opt.light if opt.light is not None else 1.0 if even else None
+    opt = replace(opt, tint=1.0 if opt.tint is None and even else opt.tint)
+    rgb = photo
+    if flat is not None:
+        with timer.step("光照校正"):
+            rgb = lighting.flat_field(rgb, flat)
+            info["平场校正"] = True
+    free = opt.usable is None and opt.corners is None and not opt.whole
+    if free:
+        with timer.step("推荐区域"):
+            area, spread = region.recommend(rgb)
+            opt = _use_area(opt, area, spread, rgb, info)
+    plane, gain, scale, dose = _light_plane(rgb, opt, wish, timer)
+    if plane.cropped:
+        warnings.append(f"填的可用区域超出了照片（照片是 {photo.shape[1]}×{photo.shape[0]} 像素），已裁到照片以内，请核对坐标")
 
     route, plan = opt.route, None
     if route != "随机":
-        try:
-            plan = _lattice_plan(plane, opt, info, warnings, timer)
-        except np.linalg.LinAlgError:
-            if route != "自动":
-                raise lat.LatticeNotFound("没有找到可靠的重复花纹，请把路线改成“随机”或“自动”") from None
-            info.pop("周期", None)
-        except lat.LatticeNotFound as e:
-            if route != "自动" or info.get("周期", {}).get("明显程度", 0) > 0.35:
-                raise
-            if info.pop("周期", None):
-                warnings.append(f"照片里有重复花纹，但没法按格子对齐（{e}）。已改按随机纹理处理，花纹在接缝处可能对不上")
+        plan, why = _try_lattice(plane, opt, info, warnings, timer)
+        if free and opt.usable and (plan is None or min(plan["exact"]) < 7 * plan["longest"]):
+            # 推荐的区域里重复次数不够：先在整张照片上找规律，再推荐一块放得下 9 个重复的
+            with timer.step("周期检测"):
+                period = _period(rgb)
+            if period:
+                area, spread = region.recommend(rgb, (9 * period, 9 * period))
+                old = plan, plane, gain, scale, dose, opt, dict(info), list(warnings)
+                opt = _use_area(replace(opt, usable=None), area, spread, rgb, info)
+                plane, gain, scale, dose = _light_plane(rgb, opt, wish, timer)
+                plan, why = _try_lattice(plane, opt, info, warnings, timer)
+                if plan is None and old[0] is not None:
+                    plan, plane, gain, scale, dose, opt, info, warnings = old
+        if plan is None:
+            _without_lattice(why, opt, warnings)
     if plan is None:
         route = "随机"
-        info.pop("周期", None)
-        info.pop("拉直前的变形像素", None)
-        plan = _random_plan(plane, opt, info, timer)
+        small = np.sqrt(np.prod(plane.image.shape[:2]) / np.prod(rgb.shape[:2])) if free else 1.0
+        plan = _random_plan(plane, opt, info, timer, float(np.clip(0.30 / small, 0.40, 0.85)))
 
     (w, h), (bw, bh) = plan["size"], plan["band"]
     with timer.step("重采样"):
         step = plan["step"]
         nu, nv = (w + bw) // step + 5, (h + bh) // step + 5
+        recipe = {}
         flat_nodes = plan["locate"](nu, nv, step)
         ext = _resample(rgb, plane.to_photo(flat_nodes), step, (h + bh, w + bw))
         def moved(shift):
@@ -652,20 +745,23 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
         used = gv.mean(axis=2)
         near = opt.light_scale or 0.25
         # 选中的区域比照片小很多时，按整张照片估计的光照不够细，在区域内再匀一次；小得越多，力度越大
-        extra = strength * float(np.clip((0.75 - min(h, w) / min(plane.image.shape[:2])) / 0.25, 0, 1))
+        extra = dose[0] * float(np.clip((0.75 - min(h, w) / min(plane.image.shape[:2])) / 0.25, 0, 1))
         reach = near * min(h, w)
         if plan["cells"] is not None:
             reach = max(reach, 3 * plan["longest"])          # 至少跨 3 个重复，免得把花纹本身匀掉
         if extra > 0.05 and reach < 0.5 * max(h, w):
             fine = lighting.estimate_light(ext, reach)
             again = lighting.gain_map(fine, fine.shape, extra, (0.7, 1.43))
+            recipe["二次增益"] = again
             ext *= cv2.resize(again, ext.shape[1::-1], interpolation=cv2.INTER_CUBIC)[..., None]
             info["区域内二次匀光"] = {"增益最小": round(float(again.min()), 3), "增益最大": round(float(again.max()), 3)}
-        info["光照校正"] = {"强度": strength, "分析范围像素": round(scale), "偏色校正强度": opt.tint,
+        info["光照校正"] = {"强度": dose[0], "分析范围像素": round(scale), "偏色校正强度": dose[1],
                         "增益最小": round(float(used.min()), 3), "增益最大": round(float(used.max()), 3)}
-        if strength > 0 and (used.max() >= hi * 0.98 or used.min() <= lo * 1.02):
+        lo, hi = opt.light_limits
+        if dose[0] > 0 and (used.max() >= hi * 0.98 or used.min() <= lo * 1.02):
             warnings.append("选中的区域里仍有过暗或反光的部分，光照校正到了上下限，建议改善布光后重拍")
         nodes = plane.to_photo(flat_nodes)
+        recipe |= {"原图坐标": nodes, "网格间隔": step, "增益": gv, "尺寸": (w, h), "重叠带": (bw, bh)}
     analysis_shape = plane.image.shape
     plane.image = None
 
@@ -691,6 +787,7 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
                     warnings.append("没有找到清楚的孔或突出结构，接缝按差异最小处理，没有设保护区域")
     with timer.step("接缝"):
         tile, guard_t, s = seam.make_tile(ext, (w, h), (bw, bh), guard, plan.get("grain"))
+        recipe |= {"左右接缝": s["seam_x"], "上下接缝": s["seam_y"]}
     with timer.step("检查"):
         line = seam.seam_lines(s["source"])
         info["最可疑位置"] = _worst(s, metrics.worst_spot(tile, line), (w, h), (bw, bh))
@@ -725,12 +822,14 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
             info["接缝穿过保护区域的比例"] = round(crossed, 4)
             if crossed > 0.02 and isinstance(info["孔阵检查"], dict):
                 warnings.append(f"接缝有 {crossed:.0%} 从孔上穿过，请检查有没有拼坏的孔")
-    info["照片均匀性"] = _check_uniform(tile if opt.tint > 0 else before, warnings)
+    info["照片均匀性"] = _check_uniform(tile if dose[1] > 0 else before, warnings)
     info["路线"] = route
     info["像素"] = {"宽": w, "高": h}
     info["重叠带像素"] = [bw, bh]
     ppm = plane.px_per_mm
     source = opt.scale_source
+    if opt.ruler:
+        source = f"照片上量了一段 {opt.ruler_mm:g} mm 的长度"
     if opt.corner_is_mm and opt.corners:
         source = "四点校正的已知矩形"
         if opt.px_per_mm:
@@ -766,7 +865,7 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
     poly = np.stack([RectBivariateSpline(np.arange(nv), np.arange(nu), nodes[..., j])(
         pts[:, 1], pts[:, 0], grid=False) for j in (0, 1)], -1)
     info["分析平面像素"] = [analysis_shape[1], analysis_shape[0]]
-    return Result(tile, before, route, info, s["source"], s["mixed"], hole, poly, gain, warnings)
+    return Result(tile, before, route, info, s["source"], s["mixed"], hole, poly, gain, warnings, recipe)
 
 
 def _worst(s, spot, size, band):

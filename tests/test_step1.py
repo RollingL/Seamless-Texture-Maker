@@ -1,0 +1,139 @@
+"""第 1 步新增的计算部分：推荐区域、量长度、后台进程、工程保存与重开。"""
+import json
+import shutil
+
+import cv2
+import numpy as np
+import pytest
+
+from seamless import imageio, job, project, region, worker
+from seamless.color import srgb_to_linear
+from seamless.pipeline import Options, process
+
+
+def grain(h, w, seed=0, coarse=3.0):
+    """像皮革那样的随机细纹，0～1 的显示值。"""
+    a = cv2.GaussianBlur(np.random.default_rng(seed).standard_normal((h, w)).astype(np.float32), (0, 0), coarse)
+    return 0.5 + 0.09 * a / a.std()
+
+
+def rgb(v):
+    return srgb_to_linear(np.clip(np.repeat(v[..., None], 3, 2) * (1.0, 0.85, 0.7), 0, 1)).astype(np.float32)
+
+
+def test_region_avoids_glare_blur_and_seams():
+    v = grain(1200, 1600)
+    v[:, :400] = cv2.GaussianBlur(v[:, :400], (0, 0), 9)                # 左边虚焦
+    y, x = np.mgrid[0:1200, 0:1600]
+    v += 0.5 * np.exp(-((x - 1500) ** 2 + (y - 150) ** 2) / 2 / 160 ** 2)   # 右上角反光
+    v[880:900] = 0.05                                                   # 一道车缝
+    (x0, y0, x1, y1), _ = region.recommend(rgb(v))
+    assert x0 >= 380 and (y1 <= 900 or y0 >= 880)
+    assert x1 <= 1250 or y0 >= 450
+    assert (x1 - x0) * (y1 - y0) > 0.15 * 1200 * 1600
+
+
+def test_even_photo_keeps_nearly_everything():
+    (x0, y0, x1, y1), spread = region.recommend(rgb(grain(900, 1200)))
+    assert (x1 - x0) * (y1 - y0) > 0.75 * 900 * 1200 and spread < 1.5
+
+
+def test_region_is_not_chosen_when_the_user_drew_one():
+    p = rgb(grain(700, 900))
+    assert "推荐区域" in process(p, Options(route="随机")).info
+    assert "推荐区域" not in process(p, Options(route="随机", usable=(100, 100, 800, 600))).info
+    whole = process(p, Options(route="随机", whole=True))
+    assert "推荐区域" not in whole.info and whole.polygon.min() > -1e-6
+
+
+def test_measured_length_gives_millimetres():
+    p = rgb(grain(700, 900))
+    r = process(p, Options(route="随机", whole=True, ruler=(100, 50, 400, 450), ruler_mm=50.0))      # 500 像素 = 50 mm
+    px, mm = r.info["像素"], r.info["毫米"]
+    assert abs(mm["宽"] - px["宽"] / 10) < 0.01 and abs(mm["高"] - px["高"] / 10) < 0.01
+    with pytest.raises(ValueError):
+        process(p, Options(route="随机", whole=True, ruler=(100, 50, 105, 50), ruler_mm=50.0))
+
+
+def test_scan_is_only_levelled_when_it_would_show():
+    """扫描件默认不动颜色；明暗起伏大到平铺会露出格子时才调匀。"""
+    v = grain(800, 800)
+    calm = process(rgb(v), Options(route="随机", scanned=True, whole=True)).info["光照校正"]
+    wavy = process(rgb(v + 0.12 * np.sin(np.linspace(0, 6, 800))[None]), Options(route="随机", scanned=True, whole=True)).info["光照校正"]
+    assert calm["强度"] == 0 and calm["偏色校正强度"] == 0 and wavy["强度"] > 0.5
+
+
+@pytest.fixture(scope="module")
+def shot(tmp_path_factory):
+    d = tmp_path_factory.mktemp("工程 测试")
+    cv2.imencode(".png", np.round(grain(700, 900)[..., None] * (150, 200, 255)).clip(0, 255).astype(np.uint8))[1].tofile(d / "皮 革.png")
+    return d
+
+
+def compute(photo, out, settings, capsys):
+    out.mkdir()
+    (out / "任务.json").write_text(json.dumps({"照片": str(photo), "设置": settings, "结果文件夹": str(out)}), encoding="utf-8")
+    code = worker.main([str(out / "任务.json")])
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    return code, lines
+
+
+def test_worker_matches_the_command_line(shot, tmp_path, capsys):
+    s = {"路线": "随机", "量长度": "100,50,400,450", "量长度毫米": "50"}
+    code, lines = compute(shot / "皮 革.png", tmp_path / "a", s, capsys)
+    assert not code and lines[-1].get("完成")
+    steps = [x["进度"] for x in lines if "进度" in x]
+    assert steps == sorted(steps) and len(steps) > 5
+    tile = np.load(tmp_path / "a" / "贴图.npy")
+    job.run(shot / "皮 革.png", tmp_path / "b", s)
+    assert np.array_equal(tile[:, :, ::-1], cv2.imdecode(np.fromfile(next((tmp_path / "b").glob("*_无缝.png")), np.uint8), -1))
+    r = json.loads((tmp_path / "a" / "结果.json").read_text("utf-8"))
+    assert r["贴图校验值"] == project.tile_sha(tile) and r["记录"]["毫米"]["宽"] == pytest.approx(tile.shape[1] / 10, abs=.01)
+
+
+def test_worker_explains_failures(shot, tmp_path, capsys):
+    (tmp_path / "坏.png").write_bytes(b"not an image")
+    code, lines = compute(tmp_path / "坏.png", tmp_path / "a", {}, capsys)
+    assert code and lines[-1]["出错"] and not (tmp_path / "a" / "结果.json").exists()
+
+
+def test_project_reproduces_the_result_after_moving(shot, tmp_path, capsys):
+    a = tmp_path / "原处"
+    shutil.copytree(shot, a)
+    s = {"路线": "随机", "可用区域": "50,40,850,660"}
+    compute(a / "皮 革.png", tmp_path / "一", s, capsys)
+    tile = np.load(tmp_path / "一" / "贴图.npy")
+    r = json.loads((tmp_path / "一" / "结果.json").read_text("utf-8"))
+    with np.load(tmp_path / "一" / "数据.npz") as d:
+        arrays = {k: d[k] for k in d.files}
+    f = a / "我的.seamless"
+    project.save(f, a / "皮 革.png", s, r["记录"], arrays, r["贴图校验值"], project.thumb(tile), imageio.load(a / "皮 革.png").sha256)
+    assert sorted(p.name for p in a.iterdir()) == ["我的.seamless", "皮 革.png"]
+    a.rename(tmp_path / "搬走了")                              # 整个文件夹换个地方，照样找得到照片
+    f = tmp_path / "搬走了" / "我的.seamless"
+    head, back, small = project.load(f)
+    photo = project.find_photo(f, head)
+    assert photo == tmp_path / "搬走了" / "皮 革.png" and head["设置"] == s
+    assert all(np.array_equal(arrays[k], back[k]) for k in arrays)
+    compute(photo, tmp_path / "二", head["设置"], capsys)
+    again = np.load(tmp_path / "二" / "贴图.npy")
+    assert np.array_equal(tile, again) and project.same_result(head, small, again) == (True, "结果和保存时完全一致")
+    assert not project.same_result(head, small, np.roll(again, 90, 1))[0]
+    photo.unlink()
+    assert project.find_photo(f, head) is None
+
+
+def test_bad_project_files_are_explained(tmp_path):
+    (tmp_path / "a.seamless").write_bytes(b"PK broken")
+    with pytest.raises(ValueError, match="不是有效的工程文件"):
+        project.load(tmp_path / "a.seamless")
+
+
+def test_failed_save_keeps_the_old_project(tmp_path, monkeypatch):
+    f = tmp_path / "a.seamless"
+    project.save(f, tmp_path / "x.png", {"路线": "随机"}, None, None, "", None, "")
+    old = f.read_bytes()
+    monkeypatch.setattr(project.zipfile.ZipFile, "writestr", lambda *a, **k: (_ for _ in ()).throw(OSError(28, "满了")))
+    with pytest.raises(OSError):
+        project.save(f, tmp_path / "x.png", {}, None, None, "", None, "")
+    assert f.read_bytes() == old and list(tmp_path.iterdir()) == [f]
