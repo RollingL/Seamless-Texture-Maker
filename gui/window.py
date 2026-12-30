@@ -1,0 +1,527 @@
+"""主窗口：左边照片，中间贴图，右边设置。"""
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+from PySide6.QtCore import QSettings, Qt, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence
+from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QSplitter,
+                               QToolButton, QVBoxLayout, QWidget)
+
+from seamless import __version__, project
+
+from . import tasks
+from .panel import Panel
+from .views import PhotoView, TileView
+
+PHOTOS = "照片 (*.png *.tif *.tiff *.jpg *.jpeg)"
+PROJECTS = f"工程 (*{project.EXT})"
+KINDS = {"PNG，16 位（推荐） (*.png)": (".png", 16), "TIFF，16 位 (*.tif)": (".tif", 16), "PNG，8 位，文件小 (*.png)": (".png", 8)}
+
+
+def tool(text, tip, check=False, call=None):
+    b = QToolButton()
+    b.setText(text)
+    b.setToolTip(tip)
+    b.setCheckable(check)
+    if call:
+        (b.toggled if check else b.clicked).connect(call)
+    return b
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("无缝贴图工具")
+        self.setAcceptDrops(True)
+        self.pool, self.job = tasks.Pool(), None
+        self.photo = None                      # tasks.open_photo 的结果
+        self.result = None                     # tasks.open_result 的结果
+        self.used = None                       # 当前结果是用哪些设置做出来的
+        self.sending = None                    # 正在处理的设置
+        self.check = None                      # 打开工程后，要和保存时核对的 (JSON, 缩略图)
+        self.path = None                       # 工程文件
+        self.dirty = False
+        self.memory = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "SeamlessTexture", "app")
+        self._build()
+        self._menus()
+        self._enable()
+        tasks.sweep()
+
+    # 搭界面
+    def _build(self):
+        self.photo_view, self.tile_view, self.panel = PhotoView(), TileView(), Panel()
+        self.tools = QButtonGroup(self)
+        left = []
+        for name, text, tip in (("看图", "看图", "拖动照片，滚轮缩放"), ("区域", "画框", "拖出要用的区域"),
+                                ("四角", "四角摆正", "照片拍歪了：把四个点拖到一个长方形的四个角上"), ("量长度", "量长度", "量一段已知长度，算出真实尺寸")):
+            b = tool(text, tip, True)
+            b.setProperty("tool", name)
+            self.tools.addButton(b)
+            left.append(b)
+        left[0].setChecked(True)
+        self.tools.buttonClicked.connect(lambda b: self._pick_tool(b.property("tool"), True))
+        t = self.tile_view
+        right = [tool("5×5", "平铺 5×5，看整体", call=lambda: t.repeat(5)), tool("10×10", "平铺 10×10，看远处有没有格子", call=lambda: t.repeat(10)),
+                 tool("四角交汇", "贴图四个角碰头的地方，原始大小", call=t.corner),
+                 tool("接缝最可疑处", "程序认为接缝最可能露馅的地方，原始大小", call=self._spot)]
+        self.toggles = [tool("接缝线", "用红线标出接缝走在哪里", True, lambda on: self._show("show_seam", on)),
+                        tool("贴图边界", "标出每张贴图的边", True, lambda on: self._show("show_border", on)),
+                        tool("处理前后", "左边处理前，右边处理后，中间的线可以拖", True, lambda on: self._show("compare", on)),
+                        tool("明暗检查", "红色偏亮，蓝色偏暗。颜色越深，平铺后越容易看出格子", True, lambda on: self._show("show_heat", on))]
+        self.tile_tools = right + self.toggles
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.addWidget(self._pane("照片", self.photo_view, [left]))
+        split.addWidget(self._pane("平铺预览", self.tile_view, [right, self.toggles]))
+        split.setChildrenCollapsible(False)
+        split.setSizes([460, 560])
+        body = QWidget()
+        row = QHBoxLayout(body)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        row.addWidget(split, 1)
+        row.addWidget(self.panel)
+        self.setCentralWidget(body)
+        self.say = QLabel("")
+        self.statusBar().addWidget(self.say, 1)
+        p, v = self.panel, self.photo_view
+        p.changed.connect(self._changed)
+        p.toolWanted.connect(self._pick_tool)
+        p.goClicked.connect(self.start)
+        p.stopClicked.connect(self.stop)
+        p.exportClicked.connect(self.export)
+        p.copyClicked.connect(self._copy)
+        v.regionEdited.connect(self._region_drawn)
+        v.cornersEdited.connect(self._corners_moved)
+        v.rulerEdited.connect(self._ruler_moved)
+        v.hovered.connect(lambda q: self.tell(f"照片坐标 {q.x():.0f}, {q.y():.0f}"))
+
+    def _pane(self, title, view, rows):
+        w = QWidget()
+        w.setObjectName("page")
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+        bar = QFrame()
+        bar.setObjectName("bar")
+        lines = QVBoxLayout(bar)
+        lines.setContentsMargins(10, 7, 10, 7)
+        lines.setSpacing(6)
+        zoom = QLabel("")
+        zoom.setObjectName("dim")
+        view.zoomed.connect(lambda k: zoom.setText(f"{k:.0%}"))
+        for i, items in enumerate(rows):
+            h = QHBoxLayout()
+            h.setSpacing(5)
+            if i == 0:
+                name = QLabel(title)
+                name.setObjectName("title")
+                h.addWidget(name)
+                h.addSpacing(6)
+            for b in items:
+                h.addWidget(b)
+            h.addStretch(1)
+            if i == 0:
+                h.addWidget(zoom)
+                h.addWidget(tool("适合窗口", "快捷键 0，或双击", call=view.fit))
+                h.addWidget(tool("1:1", "原始大小，快捷键 1", call=lambda: view.look(1.0)))
+            lines.addLayout(h)
+        v.addWidget(bar)
+        v.addWidget(view, 1)
+        return w
+
+    def _menus(self):
+        def act(menu, text, call, key=None):
+            a = QAction(text, self)
+            if key:
+                a.setShortcut(QKeySequence(key))
+            a.triggered.connect(lambda: call())
+            menu.addAction(a)
+            return a
+        m = self.menuBar().addMenu("文件")
+        self.a_open = act(m, "打开照片…", self.choose_photo, "Ctrl+O")
+        self.a_project = act(m, "打开工程…", self.choose_project, "Ctrl+Shift+O")
+        m.addSeparator()
+        self.a_save = act(m, "保存工程", self.save, "Ctrl+S")
+        self.a_save_as = act(m, "工程另存为…", self.save_as, "Ctrl+Shift+S")
+        self.a_export = act(m, "导出贴图…", self.export, "Ctrl+E")
+        m.addSeparator()
+        act(m, "退出", self.close, "Ctrl+Q")
+        m = self.menuBar().addMenu("处理")
+        self.a_go = act(m, "开始处理", self.start, "F5")
+        self.a_stop = act(m, "取消", self.stop, "Esc")
+        m = self.menuBar().addMenu("帮助")
+        act(m, "使用说明", self.help, "F1")
+        act(m, "关于", self.about)
+        bar = self.addToolBar("常用")
+        bar.setMovable(False)
+        bar.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+        for a in (self.a_open, self.a_project):
+            bar.addAction(a)
+        bar.addSeparator()
+        for a in (self.a_save, self.a_export):
+            bar.addAction(a)
+
+    def _enable(self):
+        has, done, busy = self.photo is not None, self.result is not None, self.job is not None
+        for b in self.tools.buttons():
+            b.setEnabled(has)
+        for b in self.tile_tools:
+            b.setEnabled(done)
+        self.panel.go.setEnabled(has and not busy)
+        self.panel.go.setText("重新处理" if done else "开始处理")
+        self.panel.export.setEnabled(done and not busy)
+        for a, on in ((self.a_save, has), (self.a_save_as, has), (self.a_export, done and not busy), (self.a_go, has and not busy),
+                      (self.a_stop, busy), (self.a_open, not busy), (self.a_project, not busy)):
+            a.setEnabled(bool(on))
+        old = done and self.used != self.panel.settings()
+        self.panel.stale.setVisible(bool(old))
+        name = self.path.name if self.path else self.photo["路径"].name if has else ""
+        self.setWindowTitle(f"{'*' if self.dirty else ''}{name} - 无缝贴图工具" if name else "无缝贴图工具")
+
+    def tell(self, text):
+        self.say.setText(text)
+
+    def alarm(self, title, text, more=""):
+        b = QMessageBox(QMessageBox.Icon.Warning, title, text, QMessageBox.StandardButton.NoButton, self)
+        b.addButton("知道了", QMessageBox.ButtonRole.AcceptRole)
+        if more:
+            b.setDetailedText(more)
+        b.exec()
+
+    def folder(self, key):
+        return self.memory.value(key, str(Path.home()))
+
+    # 打开
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls() and not self.job:
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        f = next((u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()), None)
+        if f:
+            self.open(f)
+
+    def open(self, f):
+        if f.lower().endswith(project.EXT):
+            self.open_project(f)
+        else:
+            self.open_photo(f)
+
+    def choose_photo(self):
+        f, _ = QFileDialog.getOpenFileName(self, "打开照片", self.folder("photo"), PHOTOS)
+        if f:
+            self.open_photo(f)
+
+    def choose_project(self):
+        f, _ = QFileDialog.getOpenFileName(self, "打开工程", self.folder("project"), PROJECTS)
+        if f:
+            self.open_project(f)
+
+    def open_photo(self, f, then=None):
+        """读照片。then 是读完以后接着做的事（打开工程时用）。"""
+        if self.job or not self._may_leave():
+            return
+        self.tell(f"正在打开 {Path(f).name} …")
+        self.setCursor(Qt.CursorShape.BusyCursor)
+        self.pool.start("照片", tasks.open_photo, (f,), lambda d: self._photo_ready(d, then), self._photo_failed)
+
+    def _photo_failed(self, said):
+        self.unsetCursor()
+        self.tell("")
+        self.alarm("打不开这张照片", said)
+
+    def _photo_ready(self, d, then=None):
+        self.unsetCursor()
+        self._drop_result()
+        self.photo, self.path, self.check, self.dirty = d, None, None, False
+        self.memory.setValue("photo", str(d["路径"].parent))
+        self.photo_view.set_image(d["图"])
+        self.panel.source, self.panel.file_dpi = str(d["路径"].parent), d["dpi"]
+        self.panel.reset()
+        w, h = d["大小"]
+        self.panel.about.setText(f"{d['路径'].name}\n{w} × {h} 像素，{d['位深']} 位" + (f"，{d['配置']}" if d["配置"] else ""))
+        self._pick_tool("看图")
+        self._show_area()
+        notes = [n for n in d["说明"] if "没有颜色配置" not in n and "JPEG" not in n]
+        if d["起伏分"] > 2.2:
+            notes.append("这张照片各处的清晰度、反光或纹理差别较大，效果可能一般。能重拍的话，灯光均匀、整张对焦清楚会好很多")
+        self.tell("；".join(notes) or "照片已打开。虚线框是推荐的区域，直接点“开始处理”就行")
+        self._enable()
+        if then:
+            then()
+
+    def open_project(self, f):
+        if self.job:
+            return
+        try:
+            head, _, small = project.load(f)
+        except (ValueError, OSError) as e:
+            return self.alarm("打不开这个工程", str(e))
+        photo = project.find_photo(f, head)
+        if photo is None:
+            b = QMessageBox(QMessageBox.Icon.Question, "找不到原来的照片",
+                            f"工程里记的照片是“{Path(head['照片']['位置'].replace(chr(92), '/')).name}”，现在不在原来的位置。",
+                            QMessageBox.StandardButton.NoButton, self)
+            pick = b.addButton("我来找", QMessageBox.ButtonRole.AcceptRole)
+            b.addButton("算了", QMessageBox.ButtonRole.RejectRole)
+            b.exec()
+            if b.clickedButton() is not pick:
+                return
+            photo, _ = QFileDialog.getOpenFileName(self, "找到原来的照片", self.folder("photo"), PHOTOS)
+            if not photo:
+                return
+        self.open_photo(str(photo), lambda: self._project_ready(Path(f), head, small))
+
+    def _project_ready(self, path, head, small):
+        if head["照片"].get("SHA256") and head["照片"]["SHA256"] != self.photo["SHA256"]:
+            self.alarm("照片和保存时不一样", "这张照片的内容和保存工程时不同，可能被修改过或选错了文件。设置照样载入，但结果会不一样。")
+        self.path, self.dirty = path, False
+        self.memory.setValue("project", str(path.parent))
+        self.panel.restore(head["设置"])
+        v, p = self.photo_view, self.panel
+        v.corners, v.ruler = p.corners, p.ruler
+        self._show_area()
+        self._enable()
+        if head.get("贴图校验值"):
+            self.check = head, small
+            self.start()
+            self.tell("工程已打开，正在按保存的设置重新计算")
+
+    # 区域、四角、长度
+    def _pick_tool(self, name, by_hand=False):
+        """by_hand：在照片上方点的工具按钮，右侧设置跟着变。"""
+        p = self.panel
+        if by_hand and name == "四角":
+            p.corner_on.setChecked(True)
+        elif by_hand and name == "量长度":
+            p.scale.setCurrentIndex(2)
+        for b in self.tools.buttons():
+            b.setChecked(b.property("tool") == name)
+        self.photo_view.set_tool(name)
+
+    def _show_area(self):
+        """照片上的框跟着右侧“取哪一块”走。"""
+        if not self.photo:
+            return
+        v, p = self.photo_view, self.panel
+        i = p.area.currentIndex()
+        w, h = self.photo["大小"]
+        found = (self.result or {}).get("推荐区域") if self.result and self.used == p.settings() else None
+        v.region = tuple(p.region) if i == 1 and p.region else (0, 0, w, h) if i == 2 else tuple(found or self.photo["推荐"])
+        v.suggested = i == 0 or (i == 1 and not p.region)                 # 还没画之前，先显示推荐的
+        if p.corner_on.isChecked() and i != 1:
+            v.region = None
+        v.polygon = self.result["选区轮廓"] if found or (self.result and self.used == p.settings()) else None
+        v.update()
+
+    def _region_drawn(self, r):
+        self.panel.region = r
+        self.panel.area.setCurrentIndex(1)
+        self._changed()
+
+    def _corners_moved(self, c):
+        self.panel.corners = [list(p) for p in c]
+        self._changed()
+
+    def _ruler_moved(self, r):
+        self.panel.ruler = r
+        self._changed()
+
+    def _changed(self):
+        if not self.photo:
+            return
+        self.dirty = True
+        if not self.panel.corner_on.isChecked() and self.photo_view.tool == "四角":
+            self._pick_tool("看图")
+        self._show_area()
+        self._enable()
+
+    # 处理
+    def start(self):
+        if not self.photo or self.job:
+            return
+        lacking = self.panel.missing()
+        if lacking:
+            return self.alarm("还差一步", lacking)
+        self.sending = self.panel.settings()
+        self.job = tasks.Job(self.photo["路径"], self.sending, self)
+        self.job.progress.connect(self._progress)
+        self.job.done.connect(self._computed)
+        self.job.failed.connect(self._broken)
+        self.job.cancelled.connect(self._stopped)
+        self.panel.set_running(True)
+        self.tell("正在处理。界面可以照常使用，随时可以取消")
+        self._enable()
+
+    def stop(self):
+        if self.job:
+            self.job.cancel()
+
+    def _progress(self, k, step):
+        self.panel.bar.setValue(round(k * 100))
+        self.panel.bar.setFormat(f"{step}  %p%" if step else "%p%")
+
+    def _over(self):
+        self.job.deleteLater()
+        self.job = None
+        self.panel.set_running(False)
+        self._enable()
+
+    def _stopped(self):
+        self.check = None
+        self._over()
+        self.tell("已取消" + ("，上一次的结果还在" if self.result else ""))
+
+    def _broken(self, said, more):
+        self.check = None
+        self._over()
+        self.tell("没有做成")
+        self.alarm("没有做成", said, more)
+
+    def _computed(self, folder):
+        self.pool.start("结果", tasks.open_result, (folder,), self._result_ready, lambda said: self._broken(said, ""))
+
+    def _result_ready(self, r):
+        self._drop_result(keep_view=True)
+        self.result, self.used = r, self.sending
+        mm = r["记录"]["毫米"]
+        self.tile_view.set_result(r["图"], r["原样"], r["接缝"], r["热力"], (mm["宽"], mm["高"]) if mm["宽"] else None)
+        self.panel.show_result(r["记录"])
+        fresh, said = True, "处理完成。黄框是实际用到的范围。先看“四角交汇”，再看 5×5 有没有格子"
+        if self.check:
+            head, small = self.check
+            import numpy as np
+            fresh, said = project.same_result(head, small, np.load(r["文件夹"] / "贴图.npy"))
+            self.check = None
+        else:
+            self.dirty = True
+        self._over()
+        self._pick_tool("看图")
+        self._show_area()
+        self.tell(said)
+        if not fresh:
+            self.alarm("结果有变化", said)
+
+    def _drop_result(self, keep_view=False):
+        if self.result:
+            shutil.rmtree(self.result["文件夹"], ignore_errors=True)
+        self.result = self.used = None
+        if not keep_view:
+            self.tile_view.clear()
+            self.panel.hide_result()
+
+    # 看结果
+    def _spot(self):
+        if self.result:
+            self.tile_view.spot(self.result["记录"]["测量结果"]["最可疑位置"])
+
+    def _show(self, what, on):
+        setattr(self.tile_view, what, on)
+        self.tile_view.update()
+
+    def _copy(self, text):
+        QGuiApplication.clipboard().setText(text)
+        self.tell(f"已复制：{text}")
+
+    # 保存和导出
+    def save(self):
+        if self.path:
+            return self._write(self.path)
+        return self.save_as()
+
+    def save_as(self):
+        if not self.photo:
+            return False
+        start = self.path or Path(self.folder("project" if self.memory.value("project") else "photo")) / (self.photo["路径"].stem + project.EXT)
+        f, _ = QFileDialog.getSaveFileName(self, "保存工程", str(start), PROJECTS)
+        if not f:
+            return False
+        return self._write(Path(f if f.lower().endswith(project.EXT) else f + project.EXT))
+
+    def _write(self, path):
+        import numpy as np
+        s = self.panel.settings()
+        record = arrays = small = None
+        sha = ""
+        if self.result and self.used == s:                        # 结果和当前设置对得上才一起存
+            record, sha = self.result["记录"], self.result["贴图校验值"]
+            folder = self.result["文件夹"]
+            with np.load(folder / "数据.npz") as d:
+                arrays = {k: d[k] for k in d.files}
+            small = project.thumb(np.load(folder / "贴图.npy", mmap_mode="r"))
+        try:
+            project.save(path, self.photo["路径"], s, record, arrays, sha, small, self.photo["SHA256"])
+        except OSError as e:
+            self.alarm("保存不了", tasks.explain(e))
+            return False
+        self.path, self.dirty = path, False
+        self.memory.setValue("project", str(path.parent))
+        self.tell(f"工程已保存：{path}" + ("" if record or not self.result else "（设置改过还没重新处理，只存了设置）"))
+        self._enable()
+        return True
+
+    def export(self):
+        if not self.result or self.job:
+            return
+        start = Path(self.folder("export")) / f"{self.photo['路径'].stem}_无缝.png"
+        f, kind = QFileDialog.getSaveFileName(self, "导出贴图", str(start), ";;".join(KINDS))
+        if not f:
+            return
+        ext, bits = KINDS.get(kind, (".png", 16))
+        path = Path(f)
+        if path.suffix.lower() not in (".png", ".tif", ".tiff"):
+            path = path.with_name(path.name + ext)
+        if path.resolve() == self.photo["路径"].resolve():
+            return self.alarm("换个名字", "这是原来的照片，不能盖掉。请换个文件名。")
+        self.memory.setValue("export", str(path.parent))
+        self.tell("正在导出 …")
+        self.panel.export.setEnabled(False)
+        self.pool.start("导出", tasks.export, (self.result["文件夹"], path, bits), self._exported, self._export_failed)
+
+    def _exported(self, path):
+        self._enable()
+        self.tell(f"已导出：{path}，旁边的 {path.with_suffix('.json').name} 记着尺寸和参数")
+
+    def _export_failed(self, said):
+        self._enable()
+        self.alarm("导出不了", said)
+
+    # 其他
+    def help(self):
+        here = Path(__file__).resolve()
+        f = next((p for p in (here.parents[2] / "使用说明.txt", here.parents[1] / "tools" / "windows" / "使用说明.txt") if p.exists()), None)
+        if f is None or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(f))):
+            self.alarm("使用说明", "没有找到“使用说明.txt”，它应该在软件文件夹里。")
+
+    def about(self):
+        b = QMessageBox(QMessageBox.Icon.NoIcon, "关于", f"无缝贴图工具 {__version__}\n\n"
+                        "全部在这台电脑上计算：不联网，不上传，没有使用统计。\n\n"
+                        "用到的开源组件：Qt / PySide6（LGPL v3）、OpenCV、NumPy、SciPy、tifffile、Pillow、imagecodecs、Little CMS。"
+                        "授权文件在软件文件夹的“授权”里。", QMessageBox.StandardButton.NoButton, self)
+        b.addButton("好", QMessageBox.ButtonRole.AcceptRole)
+        b.exec()
+
+    def _may_leave(self):
+        """有没保存的改动时先问一句。返回可不可以继续。"""
+        if not self.dirty or not self.photo:
+            return True
+        b = QMessageBox(QMessageBox.Icon.Question, "要保存工程吗", "设置或结果还没有保存。", QMessageBox.StandardButton.NoButton, self)
+        yes = b.addButton("保存", QMessageBox.ButtonRole.AcceptRole)
+        no = b.addButton("不保存", QMessageBox.ButtonRole.DestructiveRole)
+        b.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        b.setDefaultButton(yes)
+        b.exec()
+        return bool(self.save()) if b.clickedButton() is yes else b.clickedButton() is no
+
+    def closeEvent(self, e):
+        if not self._may_leave():
+            return e.ignore()
+        if self.job:
+            self.job.blockSignals(True)
+            self.job.cancel()
+            self.job.process.waitForFinished(3000)
+            shutil.rmtree(self.job.folder, ignore_errors=True)
+        self._drop_result(keep_view=True)
+        e.accept()
