@@ -164,6 +164,7 @@ class Panel(QWidget):
             g.addWidget(w, 1, i)
             g.setColumnStretch(i, 1)
         for w in (self.cw, self.ch):
+            w.setMinimumWidth(70)
             w.valueChanged.connect(self._touch)
         self.unit.currentIndexChanged.connect(self._touch)
         self.box.addWidget(self.corner_box)

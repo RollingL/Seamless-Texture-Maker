@@ -107,11 +107,13 @@ def test_project_reproduces_the_result_after_moving(shot, tmp_path, capsys):
     with np.load(tmp_path / "一" / "数据.npz") as d:
         arrays = {k: d[k] for k in d.files}
     f = a / "我的.seamless"
-    project.save(f, a / "皮 革.png", s, r["记录"], arrays, r["贴图校验值"], project.thumb(tile), imageio.load(a / "皮 革.png").sha256)
+    done = project.bundle(r["记录"], arrays, r["贴图校验值"], project.thumb(tile))
+    project.save(f, a / "皮 革.png", s, imageio.load(a / "皮 革.png").sha256, done)
     assert sorted(p.name for p in a.iterdir()) == ["我的.seamless", "皮 革.png"]
     a.rename(tmp_path / "搬走了")                              # 整个文件夹换个地方，照样找得到照片
     f = tmp_path / "搬走了" / "我的.seamless"
-    head, back, small = project.load(f)
+    head, files = project.load(f)
+    back, small = project.arrays(files), project.picture(files)
     photo = project.find_photo(f, head)
     assert photo == tmp_path / "搬走了" / "皮 革.png" and head["设置"] == s
     assert all(np.array_equal(arrays[k], back[k]) for k in arrays)
@@ -131,9 +133,9 @@ def test_bad_project_files_are_explained(tmp_path):
 
 def test_failed_save_keeps_the_old_project(tmp_path, monkeypatch):
     f = tmp_path / "a.seamless"
-    project.save(f, tmp_path / "x.png", {"路线": "随机"}, None, None, "", None, "")
+    project.save(f, tmp_path / "x.png", {"路线": "随机"}, "")
     old = f.read_bytes()
     monkeypatch.setattr(project.zipfile.ZipFile, "writestr", lambda *a, **k: (_ for _ in ()).throw(OSError(28, "满了")))
     with pytest.raises(OSError):
-        project.save(f, tmp_path / "x.png", {}, None, None, "", None, "")
+        project.save(f, tmp_path / "x.png", {}, "")
     assert f.read_bytes() == old and list(tmp_path.iterdir()) == [f]

@@ -29,7 +29,7 @@ python -m seamless 照片文件夹 -o 结果文件夹 -j 2     # 命令行批量
 
 - `seamless/`：程序。`pipeline.py` 是主流程，`lattice.py` 测重复规律和变形，`align.py` 做接缝处对齐，`seam.py` 找接缝，`lighting.py` 匀光
   `region.py` 推荐区域，`icc.py` 换算颜色配置，`project.py` 存取工程文件，`worker.py` 是界面调用的后台计算进程
-- `gui/`：界面。`window.py` 主窗口，`views.py` 照片和平铺预览，`panel.py` 右侧设置，`tasks.py` 后台任务
+- `gui/`：界面。`window.py` 主窗口，`views.py` 照片和平铺预览，`panel.py` 右侧设置，`tasks.py` 后台任务，`flow.py` 会换行的按钮栏
 - `tests/`：`python -m pytest -q -n 4`；测试时会禁止一切网络连接
 - `tools/`：半真实样张、第一轮清单、Windows 打包、VRED 检查包、结果网页
 - `samples/`：样张来源核对表（`sources*.csv` 里有授权和出处）和处理清单。图片本身没有放进仓库

@@ -104,28 +104,28 @@ def _with_names(rows, notes):
     return rows
 
 
-def explain(e):
-    """把程序报错翻成看得懂的话。"""
+def explain(e, window=False):
+    """把程序报错翻成看得懂的话。window 表示在界面里显示。"""
     from tifffile import TiffFileError
     from PIL import UnidentifiedImageError
     kind = type(e).__name__
     if isinstance(e, FileNotFoundError):
-        return f"找不到文件：{e.filename}。请检查清单里的文件名"
+        return f"找不到：{e.filename2 or e.filename}。" + ("它可能被移动、改名或删除了" if window else "请检查清单里的文件名")
     if isinstance(e, PermissionError):
-        return f"没有权限读写：{e.filename}。如果它正在别的软件里打开，请先关掉"
+        return f"没有权限读写：{e.filename2 or e.filename}。如果它正在别的软件里打开，请先关掉"
     if isinstance(e, MemoryError) or "Insufficient memory" in str(e) or "Unable to allocate" in str(e):
         return "内存不够。请关掉别的软件，或把照片裁小一些再试"
     if isinstance(e, (UnidentifiedImageError, TiffFileError)):
         return "这个文件不是有效的图片，可能已损坏、没拷贝完，或扩展名和实际格式不符"
     if kind in ("ValueError", "LatticeNotFound") and any("\u4e00" <= c <= "\u9fff" for c in str(e)):
         return str(e)
-    if isinstance(e, OSError) and e.errno == 28:
+    if isinstance(e, OSError) and (e.errno == 28 or "requested and" in str(e)):          # 后一种是 NumPy 写文件写不下
         return "磁盘空间不够，请清理后再试"
     if isinstance(e, OSError) and e.errno:
         return f"文件读写出错：{e.filename or ''}（{e.strerror}）"
     if isinstance(e, (OSError, SyntaxError)) or "decode" in str(e) or "decompress" in str(e):
         return "图片读不出来，可能已损坏或没有拷贝完，请重新复制一份"
-    return "程序内部出错，请把这个文件夹里的“失败原因.txt”发给开发者"
+    return "程序内部出错，请把" + ("“出错记录.txt”" if window else "这个文件夹里的“失败原因.txt”") + "发给开发者"
 
 
 def _one(args):

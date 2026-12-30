@@ -6,11 +6,14 @@ import shutil
 import sys
 import tempfile
 import time
+import traceback
+from datetime import datetime
 from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QRunnable, QThreadPool, Signal, Slot
+from PySide6.QtCore import (QLockFile, QObject, QProcess, QProcessEnvironment, QRunnable, QStandardPaths, QThreadPool, Signal,
+                            Slot)
 
 from seamless import imageio, preview, region
 from seamless.__main__ import explain
@@ -19,6 +22,22 @@ from .views import Pyramid, seam_layers
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMP = "seamless-tmp-"
+LOCK = "正在使用.lock"
+
+
+def log_file():
+    where = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericConfigLocation)
+    return Path(where) / "SeamlessTexture" / "出错记录.txt"
+
+
+def note_error(text):
+    """把出错的细节记进“出错记录.txt”，方便查原因。写不进去就算了。"""
+    try:
+        log_file().parent.mkdir(parents=True, exist_ok=True)
+        with open(log_file(), "a", encoding="utf-8") as f:
+            f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}\n{text}\n\n")
+    except OSError:
+        pass
 
 
 class _Signals(QObject):
@@ -39,7 +58,8 @@ class Task(QRunnable):
         try:
             out = self.fn(*self.args)
         except Exception as e:
-            self.signals.failed.emit(explain(e))
+            note_error(traceback.format_exc())
+            self.signals.failed.emit(explain(e, True))
         else:
             self.signals.done.emit(out)
 
@@ -69,8 +89,8 @@ class Pool:
     def busy(self, name):
         return name in self.now
 
-    def drop(self, name):
-        self.now.pop(name, None)
+    def finish(self):
+        self.pool.waitForDone()
 
 
 def open_photo(path):
@@ -98,7 +118,7 @@ def open_result(folder):
 
 
 def export(folder, path, bits):
-    """把贴图写成 PNG 或 TIFF，旁边放同名 JSON。先写临时文件，成功后再换上去。"""
+    """把贴图写成 PNG 或 TIFF，旁边放同名 JSON。两个都先写成临时文件，都成功了再换上去。"""
     folder, path = Path(folder), Path(path)
     r = json.loads((folder / "结果.json").read_text(encoding="utf-8"))
     tile = np.load(folder / "贴图.npy")
@@ -107,25 +127,58 @@ def export(folder, path, bits):
     record = r["记录"]
     record["贴图"] = path.name
     record["颜色"]["位深"] = bits
-    part = path.with_name(path.stem + ".tmp" + path.suffix)
+    side = path.with_suffix(".json")
+    parts = path.with_name(path.stem + ".tmp" + path.suffix), side.with_name(side.name + ".tmp")
     try:
-        imageio.write(part, tile)
-        part.replace(path)
+        imageio.write(parts[0], tile)
+        parts[1].write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        parts[0].replace(path)
+        parts[1].replace(side)
     finally:
-        part.unlink(missing_ok=True)
-    path.with_suffix(".json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        for p in parts:
+            p.unlink(missing_ok=True)
     return path
 
 
-def new_folder():
-    return Path(tempfile.mkdtemp(prefix=TEMP))
+def foreign_record(path):
+    """path 旁边已经有同名 JSON，而且不是这张贴图的记录，返回它；否则返回 None。"""
+    side = Path(path).with_suffix(".json")
+    if not side.exists():
+        return None
+    try:
+        mine = json.loads(side.read_text(encoding="utf-8"))["贴图"] == Path(path).name
+    except (OSError, ValueError, KeyError, TypeError):
+        mine = False
+    return None if mine else side
+
+
+class Room:
+    """这个窗口自己的临时文件夹。用一个锁文件表示“正在使用”，别的窗口就不会来清理。"""
+
+    def __init__(self):
+        self.path = Path(tempfile.mkdtemp(prefix=TEMP))
+        self.lock = QLockFile(str(self.path / LOCK))
+        self.lock.setStaleLockTime(0)
+        self.lock.tryLock(0)
+
+    def folder(self):
+        return Path(tempfile.mkdtemp(dir=self.path))
+
+    def close(self):
+        self.lock.unlock()
+        shutil.rmtree(self.path, ignore_errors=True)
 
 
 def sweep():
-    """清掉上次没来得及删的临时文件夹（例如断电）。只动一天以前、自己建的。"""
+    """清掉上次没来得及删的临时文件夹（例如断电、被强行关掉）。锁还占着的是别的窗口在用，不动。"""
     for p in Path(tempfile.gettempdir()).glob(TEMP + "*"):
         try:
-            if p.is_dir() and time.time() - p.stat().st_mtime > 86400:
+            if not p.is_dir() or not ((p / LOCK).exists() or time.time() - p.stat().st_mtime > 60):
+                continue                                     # 刚建好还没来得及上锁的也不动
+            lock = QLockFile(str(p / LOCK))
+            lock.setStaleLockTime(0)
+            if lock.tryLock(0):
+                lock.unlock()
                 shutil.rmtree(p, ignore_errors=True)
         except OSError:
             pass
@@ -139,12 +192,12 @@ class Job(QObject):
     failed = Signal(str, str)
     cancelled = Signal()
 
-    def __init__(self, photo, settings, parent=None):
+    def __init__(self, photo, sha, settings, folder, parent=None):
         super().__init__(parent)
-        self.folder = new_folder()
+        self.folder = folder
         self.buffer, self.error, self.stopping, self.over = b"", None, False, False
         job = self.folder / "任务.json"
-        job.write_text(json.dumps({"照片": str(photo), "设置": settings, "结果文件夹": str(self.folder)}, ensure_ascii=False),
+        job.write_text(json.dumps({"照片": str(photo), "照片校验值": sha, "设置": settings, "结果文件夹": str(self.folder)}, ensure_ascii=False),
                        encoding="utf-8")
         self.process = QProcess(self)
         env = QProcessEnvironment.systemEnvironment()
@@ -198,4 +251,5 @@ class Job(QObject):
         else:
             said, more = self.error or ("后台计算被系统关掉了，多半是内存不够。请关掉别的软件，或把区域画小一些再试",
                                         bytes(self.process.readAllStandardError()).decode("utf-8", "replace"))
+            note_error(f"{said}\n{more}")
             self.failed.emit(said, more)

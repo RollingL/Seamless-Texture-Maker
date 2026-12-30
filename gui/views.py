@@ -8,7 +8,7 @@ import math
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform)
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
@@ -113,6 +113,11 @@ class Canvas(QWidget):
     def resizeEvent(self, e):
         if self.fitting:
             self.fit()
+
+    def event(self, e):
+        if e.type() == QEvent.Type.DevicePixelRatioChange and self.fitting:         # 拖到缩放比例不同的另一台显示器
+            self.fit()
+        return super().event(e)
 
     def wheelEvent(self, e):
         if self.extent() is not None:

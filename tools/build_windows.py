@@ -3,10 +3,12 @@
 用法：python tools/build_windows.py 下载目录 输出目录
 下载目录里要有 python-3.13.x-embed-amd64.zip，以及 wheels 子文件夹里的各个 win_amd64 whl（见 README）。
 """
+import compileall
 import shutil
 import sys
 import zipfile
 from pathlib import Path
+from py_compile import PycInvalidationMode
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = ROOT / "tools" / "windows"
@@ -57,10 +59,17 @@ if __name__ == "__main__":
 START = '''"""无缝贴图工具.exe 启动的界面入口。"""
 import sys
 
-from gui.__main__ import main
-
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        from gui.__main__ import main
+        code = main()
+    except Exception as e:                    # 没有控制台，不弹窗的话什么都看不到
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, "软件打不开，多半是有文件没解压完，或者被杀毒软件隔离了。"
+                                         "请把压缩包重新整个解压一次再试。\\n\\n细节：" + f"{type(e).__name__}: {e}",
+                                         "无缝贴图工具", 0x10)
+        code = 1
+    sys.exit(code)
 '''
 
 
@@ -84,6 +93,14 @@ def launcher(out, app):
     (app / "启动器").mkdir()
     shutil.copy2(FILES / "sitecustomize.py", app / "启动器")
     (out / f"{dll.stem}._pth").write_text(f"程序\\{dll.stem}.zip\n程序\\启动器\nimport site\n", encoding="utf-8", newline="\r\n")
+
+
+def compile_all(app):
+    """预先编译好，打开和每次处理都能快几秒。运行时不写文件，所以要在这里做；自己的代码改了会自动重新编译。"""
+    if f"python{sys.version_info[0]}{sys.version_info[1]}.dll" not in {p.name for p in app.iterdir()}:
+        sys.exit("请用和便携包相同版本的 Python 来打包，否则预编译的文件用不上")
+    for folder, check in ((app / "Lib", "UNCHECKED_HASH"), (app / "seamless", "CHECKED_HASH"), (app / "gui", "CHECKED_HASH")):
+        compileall.compile_dir(folder, quiet=2, stripdir=str(app.parent), invalidation_mode=PycInvalidationMode[check])
 
 
 def main(src, out):
@@ -114,6 +131,7 @@ def main(src, out):
     (app / "batch.py").write_text(BATCH, encoding="utf-8")
     shutil.copytree(FILES / "许可", app / "许可")
     launcher(out, app)
+    compile_all(app)
     (out / "照片放这里").mkdir()
     (out / "批量处理.bat").write_bytes(BAT.replace("\n", "\r\n").encode("ascii"))
     for name in ("使用说明.txt", "照片放这里/样张清单.csv"):

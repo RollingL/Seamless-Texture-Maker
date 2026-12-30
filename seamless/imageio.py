@@ -21,6 +21,7 @@ from .icc import gray_table, to_srgb
 
 Image.MAX_IMAGE_PIXELS = None          # 允许导入超过 8K 的原图
 MAX_PIXELS = 400_000_000               # 约 20000×20000，防止误开超大文件把内存占满
+TOO_BIG = "图片太大（{}×{}），请先裁切到 2 万像素以内"
 READABLE = {".png", ".tif", ".tiff", ".jpg", ".jpeg"}
 SRGB = imagecodecs.cms_profile("srgb")  # 写进每张贴图的标准 sRGB 配置，588 字节
 
@@ -55,6 +56,8 @@ def _read_raw(path):
             if len(tf.pages) == 0:
                 raise ValueError("文件不完整，可能没有拷贝完，请重新复制一份")
             page = max(tf.pages[:8], key=lambda p: p.imagewidth * p.imagelength)     # 第一页有时只是缩略图
+            if page.imagewidth * page.imagelength > MAX_PIXELS:
+                raise ValueError(TOO_BIG.format(page.imagewidth, page.imagelength))
             end = path.stat().st_size
             if any(o + n > end for o, n in zip(page.dataoffsets, page.databytecounts)):
                 raise ValueError("文件不完整，可能没有拷贝完，请重新复制一份")
@@ -71,7 +74,7 @@ def _read_raw(path):
             return a, (bytes(tag.value) if tag else None), (int(ori.value) if ori else 1)
     with Image.open(path) as im:
         if im.width * im.height > MAX_PIXELS:
-            raise ValueError(f"图片太大（{im.width}×{im.height}），请先裁切到 2 万像素以内")
+            raise ValueError(TOO_BIG.format(im.width, im.height))
         icc = im.info.get("icc_profile")
         ori = int(im.getexif().get(274, 1) or 1)
         if suffix == ".png":

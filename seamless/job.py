@@ -99,6 +99,20 @@ def make_record(photo, opt, res, tile_name, bits=16):
     }
 
 
+def _keep_other_photo(out_dir, record_file, sha):
+    """换了照片但名字相同：上一张的成品改名留着，不悄悄盖掉。"""
+    try:
+        old = json.loads(record_file.read_text(encoding="utf-8"))["原图"]["SHA256"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if old != sha:
+        n = 1
+        while (to := out_dir.with_name(f"{out_dir.name}_旧照片{n}")).exists():
+            n += 1
+        out_dir.rename(to)
+        out_dir.mkdir()
+
+
 def run(path, out_dir, row=None, folder=None):
     path, out_dir = Path(path), Path(out_dir)
     row = row or {}
@@ -111,8 +125,14 @@ def run(path, out_dir, row=None, folder=None):
     res = process(photo.rgb, opt, flat, timer)
     name = row.get("样本编号") or path.stem
     tile_file = out_dir / f"{name}_无缝.png"
+    _keep_other_photo(out_dir, tile_file.with_suffix(".json"), photo.sha256)
+    part = tile_file.with_name(name + ".tmp.png")
     with timer.step("写入贴图"):
-        imageio.save(tile_file, res.tile, 16)
+        try:
+            imageio.save(part, res.tile, 16)
+            part.replace(tile_file)                          # 写完整了才换上去，磁盘满也不会弄坏旧成品
+        finally:
+            part.unlink(missing_ok=True)
     record = make_record(photo, opt, res, tile_file.name)
     # 贴图和 JSON 是交付内容；预览只供检查，单独计时
     side = Timer()

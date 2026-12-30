@@ -36,6 +36,8 @@ def work(job):
     opt, flat_path = jobs.options_from_row(row, path.parent)
     with timer.step("读取"):
         photo = imageio.load(path)
+        if job.get("照片校验值", photo.sha256) != photo.sha256:
+            raise ValueError("这张照片打开以后又被改过。请重新打开它，再开始处理")
         flat = imageio.load(flat_path).rgb if flat_path else None
     res = process(photo.rgb, opt, flat, timer)
     record = jobs.make_record(photo, opt, res, f"{path.stem}_无缝.png")
@@ -64,7 +66,7 @@ def main(argv):
         work(json.loads(Path(argv[0]).read_text(encoding="utf-8")))
     except Exception as e:
         from .__main__ import explain
-        tell(出错=explain(e), 细节=traceback.format_exc())
+        tell(出错=explain(e, True), 细节=traceback.format_exc())
         return 1
     return 0
 
