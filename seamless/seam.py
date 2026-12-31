@@ -252,7 +252,9 @@ def _blend(a, b, d, closed=False):
         k = 1 / np.sqrt(np.maximum(m * m + (1 - m) ** 2 + 2 * rho * m * (1 - m), 0.4))
         out = out + fa * ((1 - m) * k)[..., None] + fb * (m * k)[..., None]
         pa, pb = la, lb
-    out = np.maximum(out + pa * (1 - last[..., None]) + pb * last[..., None], 0)
+    out = out + pa * (1 - last[..., None]) + pb * last[..., None]
+    # 浅色块旁边的细缝配上深色块的底子会变成死黑或发青：结果不许超出两层原来的范围
+    out = np.clip(out, 0.9 * np.minimum(a, b), 1.1 * np.maximum(a, b))
     return out[n:-n] if n else out
 
 

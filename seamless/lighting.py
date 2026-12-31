@@ -2,7 +2,7 @@
 import cv2
 import numpy as np
 
-from .color import luminance
+from .color import LUMA, luminance
 
 
 def _blur(a, sigma):
@@ -141,17 +141,58 @@ def _wrap(v, s):
     return cv2.GaussianBlur(v, (0, 0), s)[n:-n, n:-n]
 
 
-def settle(tile, light=1.0, tint=1.0, work=400, reach=0.06, least=0):
+def _drift(small, cells, light, tint):
+    """规则花纹横竖各重复了 cells 次：减去平均花纹，剩下的缓慢变化不可能是花纹，只能是光线。返回压平它的增益。
+
+    只管整张贴图里起伏一两个来回的那部分，平铺后的格子就是它造成的；每块砖、每根纱自己的深浅不动。
+    """
+    nx, ny = cells
+    h, w = small.shape[:2]
+    m = max(4, min(32, int(min(h / ny, w / nx))))
+    v = np.log(np.maximum(cv2.resize(small, (nx * m, ny * m), interpolation=cv2.INTER_AREA), 1e-4))
+    v = v - np.tile(v.reshape(ny, m, nx, m, 3).mean(axis=(0, 2)), (ny, nx, 1))
+    F = np.fft.fft2(v, axes=(0, 1)) / (nx * m * ny * m)
+    y, x = (np.arange(h) + 0.5) / h, (np.arange(w) + 0.5) / w
+    out = np.zeros((h, w, 3))
+    a, b = min(2, ny // 4), min(2, nx // 4)                   # 重复太少时分不清是光线还是各块自己的深浅，不动
+    for i in range(-a, a + 1):
+        for j in range(-b, b + 1):
+            if i or j:
+                wave = np.exp(2j * np.pi * i * (y - 0.5 / (ny * m)))[:, None] * np.exp(2j * np.pi * j * (x - 0.5 / (nx * m)))
+                out += (wave[..., None] * F[i, j]).real
+    level = out @ LUMA
+    return np.clip(np.exp(-light * level[..., None] - tint * (out - level[..., None])), 0.6, 1.6).astype(np.float32)
+
+
+def settle(tile, light=1.0, tint=1.0, work=400, reach=0.06, least=0, cells=None):
     """成品上最后压平一次残留的缓慢明暗和偏色，它们平铺后会连成格子。
 
     只用在细纹为主的材质（皮革、绒面、织物、磨砂膜）上：缓慢起伏和最细的纹理相比不到三分之一。
-    大理石、木纹这类材质，大块深浅就是花纹本身，保持原样。返回缩小的三通道增益，不需要处理时返回 None。
+    大理石、木纹这类材质，大块深浅就是花纹本身，保持原样；幻彩、双色这类颜色成块变化的，只压明暗不压颜色。返回缩小的三通道增益，不需要处理时返回 None。
     """
-    k = max(1.0, min(tile.shape[:2]) / work)
-    small = cv2.resize(tile, None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA) if k > 1 else tile
+    h, w = tile.shape[:2]
+    k = max(1.0, min(h, w) / work)
+    size = (round(w / k), round(h / k))
+    small = cv2.resize(tile, size, interpolation=cv2.INTER_AREA)
+    first = _drift(small, cells, light, tint) if cells else None
+    near = max(reach * min(size), least / k)                  # 规则花纹：至少跨一个重复，免得把花纹本身匀掉
+    # 毛孔、孔洞、深缝不算在内，不然孔密的地方会被当成阴影提亮，材料的底色反而变花
+    f = max(1.0, min(h, w) / 1280)
+    mid = cv2.resize(tile, (round(w / f), round(h / f)), interpolation=cv2.INTER_AREA) if f > 1 else tile
+    keep = (~dark_spots(luminance(mid), 2 * near * k / f)).astype(np.float32)
+    solid = cv2.resize(mid * keep[..., None], size, interpolation=cv2.INTER_AREA)
+    keep = cv2.resize(keep, size, interpolation=cv2.INTER_AREA)
+    if first is not None:
+        small, solid = small * first, solid * first
+
+    def slow(s):
+        low = np.maximum(_wrap(solid, s) / np.maximum(_wrap(keep, s), 1e-3)[..., None], 1e-5)
+        lum = luminance(low)
+        return np.log(lum), np.log(low / lum[..., None])
     log = np.log(np.maximum(luminance(small), 1e-4))
-    near = max(reach * min(log.shape), least / k)             # 规则花纹：至少跨一个重复，免得把花纹本身匀掉
-    share = float(_wrap(log, near).std() / max((log - _wrap(log, 2.0)).std(), 1e-6))
+    fine = max(float((log - _wrap(log, 2.0)).std()), 1e-6)
+    level, colour = slow(near)
+    share, stain = float(level.std()) / fine, float(colour.std(axis=(0, 1)).max())
     # 纹理颗粒有多大：哪一档粗细的起伏最强。压平的范围至少是颗粒的几倍，免得把颗粒本身抹平
     sizes, prev, power = 2.0 ** np.arange(6), log, []
     for s in sizes:
@@ -159,17 +200,15 @@ def settle(tile, light=1.0, tint=1.0, work=400, reach=0.06, least=0):
         power.append(float((prev - low).var()))
         prev = low
     s = near if least else max(near, 2.5 * sizes[int(np.argmax(power))])
-    if s > 0.2 * min(log.shape):
-        return None
+    if s > 0.2 * min(size):
+        return first
     dose = float(np.clip((0.44 - share) / 0.12, 0, 1))
-    if dose * max(light, tint) < 0.05:
-        return None
-    low = np.maximum(_wrap(small, s), 1e-5)
-    lum = luminance(low)
-    colour = low / lum[..., None]
-    g = (np.exp(np.log(lum).mean()) / lum)[..., None] ** (light * dose)
-    g = g * (np.exp(np.log(colour).mean(axis=(0, 1))) / colour) ** (tint * dose)
-    return np.clip(g, 0.6, 1.6).astype(np.float32)
+    light, tint = light * dose, tint * dose * float(np.clip((0.08 - stain) / 0.03, 0, 1))
+    if max(light, tint) < 0.05:
+        return first
+    level, colour = slow(s)
+    g = np.exp(light * (level.mean() - level)[..., None] + tint * (colour.mean(axis=(0, 1)) - colour))
+    return np.clip(g if first is None else g * first, 0.6, 1.6).astype(np.float32)
 
 
 def apply_wrapped(tile, gain):

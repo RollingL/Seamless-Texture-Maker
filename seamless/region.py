@@ -2,15 +2,16 @@
 
 贴图的左边和右边、上边和下边将来要接在一起。接缝显眼，多半是因为两边的质感不同：一边清楚一边模糊、
 一边粗纹一边细纹、纹路朝向不同。这些靠后面的计算补不回来，只能一开始就挑两边像的地方。
-各项的轻重和 VISIBLE 这条线，是用 76 张盲评打过分的皮革、麂皮、织物贴图定出来的：差别在 0.3 以内的
-20 张里 18 张看不出接缝，超过 0.5 的 24 张全都看得出。
+各项的轻重和 VISIBLE 这条线，是用 156 张盲评打过分的皮革、麂皮、织物贴图定出来的：差别在 0.3 以内的
+51 张里 46 张没有显眼的接缝，超过 0.5 的 38 张里 34 张有。石材、木纹、墙面的 78 张上没有这么准，只能当参考。
 """
 from __future__ import annotations
 
 import cv2
 import numpy as np
 
-from .color import LUMA
+from . import align
+from .color import LUMA, display
 
 CELLS = 56                 # 短边大约分成这么多格
 LEAST = 0.30               # 推荐区域的边长不小于照片短边的这个比例
@@ -22,6 +23,7 @@ TURN, TONE = 0.35, 0.30    # 纹路走向、明暗的分量
 INSIDE = 0.5               # 区域内部起伏的分量
 SIGHT = 64                 # 人眼在原始大小下比较的是多大一片（像素）
 BAND = 0.17                # 重叠带占区域边长的比例
+PARALLEL = (2.0, 0.6)      # 木纹、拉丝：两边的纹路会一条条对上，纹理差一点看不出来，明暗差一点却很显眼。明暗、纹理各乘这么多
 VISIBLE, WIDTH = 0.38, 0.10       # 差别是 VISIBLE 时，看得出和看不出接缝各占一半；差一个 WIDTH 就明显偏向一边
 AREA = (0.25, 0.85)        # 面积越大重复越疏：面积每缩小到 1/e，要多换来这么多（对数）把握才值得。细纹、大块花纹各一个
 LINE = 13                  # 连续这么多格都偏离周围，就当作缝线
@@ -100,6 +102,11 @@ def _patchy(maps):
     return wide / fine
 
 
+def worth(rgb):
+    """面积值多少：见 AREA。选大小时，面积的对数乘以它，减去看得出接缝的风险，取最大。"""
+    return float(np.interp(_patchy(measure(rgb)[1]), (0.6, 1.4), AREA))
+
+
 def check_size(rgb):
     H, W = rgb.shape[:2]
     if min(H, W) < SMALLEST:
@@ -113,7 +120,7 @@ def _box(I, y, x, h, w):
 class Match:
     """接缝两侧的质感差别。先把照片按小格量好，之后任意大小和位置的长方形都能很快算出来。"""
 
-    def __init__(self, rgb, cell):
+    def __init__(self, rgb, cell, parallel=False):
         H, W = rgb.shape[:2]
         self.cell, size = cell, (W // cell, H // cell)
         soft = max(SIGHT / cell, 0.6)
@@ -122,14 +129,18 @@ class Match:
             return cv2.GaussianBlur(v, (0, 0), soft, borderType=cv2.BORDER_REPLICATE)
         base = np.sqrt(np.maximum(rgb[:size[1] * cell, :size[0] * cell] @ LUMA, 0)).astype(np.float32)
         mean = np.maximum(_shrink(base, size), 0.02)
-        maps = [TONE * low(2 * np.log(mean))]
+        tone, fine = PARALLEL if parallel else (1.0, 1.0)
+        maps = [tone * TONE * low(2 * np.log(mean))]
+        gx, gy = np.diff(base, axis=1, append=base[:, -1:]), np.diff(base, axis=0, append=base[-1:])
+        xx, yy, xy = (low(_shrink(v, size)) for v in (gx * gx, gy * gy, gx * gy))
+        maps += [fine * TURN * (xx - yy) / (xx + yy + 1e-9), fine * TURN * 2 * xy / (xx + yy + 1e-9)]      # 最细的纹路：虚焦会拖成斜丝
         for part in DETAIL:                                   # 每档比上一档粗一倍
             blur = cv2.GaussianBlur(base, (0, 0), 1.4)
             band = base - blur
-            maps.append(part * low(0.5 * np.log(_shrink(band * band, size) / mean ** 2 + 1e-7)))
+            maps.append(fine * part * low(0.5 * np.log(_shrink(band * band, size) / mean ** 2 + 1e-7)))
             gx, gy = cv2.Sobel(blur, cv2.CV_32F, 1, 0), cv2.Sobel(blur, cv2.CV_32F, 0, 1)
             xx, yy, xy = (low(_shrink(v, size)) for v in (gx * gx, gy * gy, gx * gy))
-            maps += [TURN * (xx - yy) / (xx + yy + 1e-9), TURN * 2 * xy / (xx + yy + 1e-9)]
+            maps += [fine * TURN * (xx - yy) / (xx + yy + 1e-9), fine * TURN * 2 * xy / (xx + yy + 1e-9)]
             base = blur[::2, ::2]
         self.maps = np.stack(maps, -1)
         self._cache = {}
@@ -170,7 +181,6 @@ class Match:
         top = np.maximum(b[X + w, Y] - b[X, Y], 0) / w
         return np.maximum(left, top) ** 0.25 + INSIDE * self._spread(h + bh, w + bw, Y, X)
 
-
     def risk(self, w, h, bw, bh, Y, X, unit):
         """贴图放在各个位置时看得出接缝的风险。参数以缩小图像素为单位，unit 是每个缩小图像素合多少格。"""
         gh, gw = self.maps.shape[:2]
@@ -186,6 +196,14 @@ def risk(gap):
     return np.logaddexp(0, (gap - VISIBLE) / WIDTH)
 
 
+def parallel(rgb):
+    """是不是木纹、拉丝这类互相平行的纹路。"""
+    H, W = rgb.shape[:2]
+    k = max(1.0, max(H, W) / 900)
+    small = _shrink(rgb, (max(1, int(W / k)), max(1, int(H / k))))
+    return align.parallel(*align.grain_direction(display(small).mean(axis=2)))
+
+
 def recommend(rgb, need=(0, 0)):
     """返回 ((x0, y0, x1, y1), 起伏分)，原图像素。整张都合适时就是整张照片。
 
@@ -197,7 +215,7 @@ def recommend(rgb, need=(0, 0)):
     c, maps = measure(rgb)
     nh, nw = maps["明暗"][0].shape
     odd = cv2.integral(_odd(maps).astype(np.uint8), sdepth=cv2.CV_64F)
-    match = Match(rgb, c)
+    match = Match(rgb, c, parallel(rgb))
     area = np.interp(_patchy(maps), (0.6, 1.4), AREA)
     best = None
     short = LEAST * min(H, W)

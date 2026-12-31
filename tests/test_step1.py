@@ -354,3 +354,79 @@ def test_slanted_brushing_in_a_small_area_still_works():
     p = rgb(0.6 + 0.08 * a / a.std())
     r = process(p, Options(route="随机", usable=(100, 50, 420, 850)))
     assert abs(r.info["选区"]["贴图横向在照片里的倾斜角"]) > 10 and min(r.tile.shape[:2]) > 60
+
+
+def test_parallel_grain_is_judged_by_tone_more_than_by_texture():
+    """木纹的接缝会逐条对上：纹理粗细差一点可以忍，明暗差一点不行。皮革正相反。"""
+    y, x = np.mgrid[0:900, 0:1400].astype(np.float32)
+    a = np.random.default_rng(3).standard_normal((40, 900)).astype(np.float32)
+    lines = cv2.resize(cv2.GaussianBlur(a, (0, 0), 2), (900, 1400), interpolation=cv2.INTER_CUBIC).T
+    wood = 0.4 + 0.05 * lines / lines.std()
+    assert region.parallel(rgb(wood)) and not region.parallel(rgb(grain(900, 1400) * 0.05 + 0.4))
+    place = (30, 30, 8, 8, np.array(5), np.array(5))
+    fade, shade = 0.4 + (wood - 0.4) * (0.6 + 0.8 * x / 1400), wood * (0.6 + 0.8 * x / 1400)
+
+    def gap(v, parallel):
+        return float(region.Match(rgb(v), 16, parallel).gap(*place))
+    assert gap(fade, True) < gap(fade, False) and gap(shade, True) > gap(shade, False)
+
+
+def test_colour_drift_is_removed_from_large_repeating_patterns():
+    """大花纹的几何膜：左边偏灰右边偏黄是光线造成的，要压平；花纹本身的明暗和颜色一点都不能少。"""
+    y, x = np.mgrid[0:360, 0:720].astype(np.float32)
+    disc = (np.hypot(x % 120 - 60, y % 120 - 60) < 45).astype(np.float32)[..., None]
+    pattern = 0.2 + disc * np.array([0.3, 0.25, 0.15], np.float32)
+    wave = np.sin(2 * np.pi * x / 720)[..., None] * np.array([0.10, 0.04, -0.12], np.float32)
+    tile = pattern * np.exp(wave)
+    g = lighting.settle(tile, least=120, cells=(6, 3))
+    out = lighting.apply_wrapped(tile, g)
+    before, after = (np.abs(np.log(v / pattern) - np.log(v / pattern).mean(axis=(0, 1))).max() for v in (tile, out))
+    assert before > 0.1 and after < 0.25 * before
+    assert np.allclose(lighting.apply_wrapped(pattern, lighting.settle(pattern, least=120, cells=(6, 3))), pattern, atol=0.004)
+
+
+def test_dark_gaps_between_different_tones_stay_clean():
+    """接缝旁边两层深浅不同的时候，中间的深色细缝不能变成死黑，也不能发青。"""
+    y, x = np.mgrid[0:400, 0:160].astype(np.float32)
+    gap = (np.abs(y % 100 - 50) < 5)[..., None]
+    a, b = (np.where(gap, 0.12, np.array(c, np.float32)).astype(np.float32) for c in ((0.6, 0.45, 0.3), (0.2, 0.2, 0.22)))
+    out = seam._blend(a, b, x - 80)
+    inside = out[np.repeat(gap, 160, 1)[..., 0] if gap.shape[1] == 1 else gap[..., 0]]
+    assert inside.min() > 0.1 and np.ptp(inside, axis=1).max() < 0.03
+
+
+def test_finishing_keeps_colour_patches_and_even_base_under_pores():
+    """幻彩、双色材质的色块是花纹，不能洗淡；毛孔有疏有密时，底色不能跟着变花。"""
+    y, x = np.mgrid[0:800, 0:800].astype(np.float32)
+    fine = (0.3 * np.exp(0.2 * np.random.default_rng(0).standard_normal((800, 800)).astype(np.float32)))[..., None]
+    blob = np.sin(2 * np.pi * x / 400) * np.sin(2 * np.pi * y / 400)
+    g = lighting.settle(fine * np.exp(0.25 * blob[..., None] * np.array([1, 0, -1], np.float32)))
+    assert g is None or np.ptp(np.log(g[..., 0] / g[..., 2])) < 0.02
+    pores = np.random.default_rng(1).random((80, 80)) < 0.1 + 0.08 * np.sin(2 * np.pi * np.arange(80) / 80)
+    base = np.where(np.repeat(np.repeat(pores, 10, 0), 10, 1) & (np.hypot(x % 10 - 5, y % 10 - 5) < 4.5), 0.03, 0.4)
+    base = np.repeat((base * np.exp(0.05 * np.random.default_rng(2).standard_normal((800, 800))))[..., None], 3, 2)
+    g = lighting.settle(base.astype(np.float32))
+    assert g is None or np.ptp(g) < 0.06
+
+
+def test_stone_tile_stays_large_in_the_final_choice_too():
+    """石材这类大块花纹，推荐区域和处理时真正取的大小要用同一套标准，不能第二步又缩到很小。"""
+    blobs = cv2.GaussianBlur(np.random.default_rng(5).standard_normal((900, 1300)).astype(np.float32), (0, 0), 25)
+    stone = rgb(np.clip(0.5 + 0.08 * blobs / blobs.std() + 0.03 * (grain(900, 1300) - 0.5) / 0.09, 0.05, 0.95))
+    r = process(stone, Options(route="随机", whole=True))
+    assert r.tile.shape[0] * r.tile.shape[1] > 0.35 * 900 * 1300
+
+
+@pytest.mark.parametrize("w,h,degrees", [(3000, 240, 18), (2500, 220, 19.5)])
+def test_long_narrow_slanted_strip_gives_a_tile_or_a_plain_message(w, h, degrees):
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    a = np.random.default_rng(8).standard_normal(6000).astype(np.float32)
+    t = np.radians(degrees)
+    v = np.interp(y * np.cos(t) - x * np.sin(t) + 3000, np.arange(6000), cv2.GaussianBlur(a[None], (0, 0), 1.5)[0])
+    try:
+        r = process(rgb(0.6 + 0.08 * v / a.std()), Options(route="随机", whole=True))
+    except ValueError as e:
+        assert "太窄" in str(e)
+    else:
+        assert min(r.tile.shape[:2]) >= 200 or any("重复会很明显" in s for s in r.warnings)
+        assert min(r.tile.shape[:2]) > 60

@@ -8,6 +8,8 @@ import scipy.ndimage as ndi
 
 from .lattice import contrast_signal
 
+GRAIN = 0.55               # 纹路一致程度超过这个值，就当作木纹这类有走向的材质
+
 
 def _match(left, right, m, axis_prior):
     """right 相对 left 的位移，亚像素。返回 (dx, dy, 可信度)。right 比 left 每边多出 m 个像素。"""
@@ -157,6 +159,11 @@ def grain_direction(lum):
     """整张图纹路的走向和一致程度。返回 (角度, 一致程度)：角度是纹路和横向的夹角（-90~90 度，向右下为正），
     一致程度 1 表示所有纹路平行，0 表示没有方向。粗细不同的纹路各看一遍，取方向最一致的。"""
     return max((_direction(lum, s) for s in (1.0, 2.2, 5.0)), key=lambda v: v[1])
+
+
+def parallel(angle, along):
+    """纹路是不是木纹、拉丝这类互相平行的，而且离横平竖直不远。"""
+    return along > GRAIN and abs((angle + 45) % 90 - 45) <= 20
 
 
 def _direction(lum, blur):

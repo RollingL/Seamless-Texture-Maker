@@ -14,7 +14,6 @@ from .perf import Timer
 
 MAX_SIDE = 8192
 FINE_PATTERN = 12          # 重复间距小于这么多像素的细密织纹，当作随机纹理找接缝就够了
-GRAIN = 0.55               # 纹路一致程度超过这个值，就当作木纹这类有走向的材质
 CALM = 0.012               # 扫描件大范围明暗起伏在这个比例以内，平铺后看不出格子，原样保留
 LINE_GUIDE = 0.03          # 接缝走在砖面上而不是砖缝里的附加代价
 ROUTES = {"规则", "混合", "随机", "自动"}
@@ -384,7 +383,7 @@ def _lattice_plan(plane, opt, info, warnings, timer):
     def locate(nu, nv, step):
         return lat.invert_field(f, dirs, origin, nu, nv, step)
     return dict(size=size, exact=exact, band=band, locate=locate, cells=cells, origin=origin, dirs=dirs,
-                basis=B, shortest=shortest, longest=max(a, b), step=max(8, int(min(a, b) / 4)))
+                basis=B, repeat=(kx, ky), shortest=shortest, longest=max(a, b), step=max(8, int(min(a, b) / 4)))
 
 
 def _scale_spread(X, Y, s, ok):
@@ -400,7 +399,7 @@ def _scale_spread(X, Y, s, ok):
     return float(hi / max(lo, 1e-12) - 1)
 
 
-def _random_plan(plane, opt, info, timer, least=0.40):
+def _random_plan(plane, opt, info, warnings, timer, least=0.40):
     """随机路线：在可用区域里挑大小和位置，让重叠带两侧尽量接近。"""
     with timer.step("选区"):
         h, w = plane.image.shape[:2]
@@ -416,11 +415,11 @@ def _random_plan(plane, opt, info, timer, least=0.40):
         grain = None
         R = np.eye(2)
         cell = max(12, round(min(h, w) / region.CELLS))
-        match = region.Match(plane.image, cell)
+        match = region.Match(plane.image, cell, align.parallel(angle, along))
         # 光照增益到了上下限的地方（几乎全黑或反光）校正不过来，尽量不选
         ok = cv2.resize(plane.usable.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
         inside = np.ones((H, W), bool)
-        if along > GRAIN and abs(turn) <= 20:
+        if align.parallel(angle, along):
             grain = "竖向" if abs(angle) > 45 else "横向"
             info["纹路走向"] = {"方向": grain, "一致程度": round(along, 2), "转正角度": round(turn, 2)}
             if abs(turn) > 0.2:                        # 纹路没摆正，转正以后再取，接缝才对得上
@@ -445,28 +444,37 @@ def _random_plan(plane, opt, info, timer, least=0.40):
         def risk(*place):
             return match.risk(*place, k / cell)
 
-        def choose(least):
+        area = region.worth(plane.image)
+
+        def choose(low_w, low_h):
             sizes, bands = [], []
-            for fw in np.linspace(1.0, least, 16):
-                for fh in np.linspace(1.0, least, 16):
+            for fw in np.linspace(1.0, low_w, 16):
+                for fh in np.linspace(1.0, low_h, 16):
                     bw = min(max(0.17 * w * fw, 48), 900, 0.3 * w * fw)
                     bh = min(max(0.17 * h * fh, 48), 900, 0.3 * h * fh)
                     tw = min(w * fw - bw - 4, opt.max_side)
                     th = min(h * fh - bh - 4, opt.max_side)
-                    sizes.append((int(tw / k), int(th / k), 0.8 * fw * fh))
+                    sizes.append((int(tw / k), int(th / k), area * float(np.log(fw * fh))))
                     bands.append((max(2, int(bw / k)), max(2, int(bh / k))))
             return _choose_place(view, ok, sizes, bands, stride, sharp, risk) \
                 or _choose_place(view, inside, sizes, bands, stride, sharp, risk)
         # 照片明暗差别大时，宁可小一点也要均匀；木纹有醒目的山形纹，太小了一眼就看出重复
         least = max(least, 0.55) if grain else least
-        # 框小、纹路又斜的时候，转正以后放不下这么大的一块，只好再小一点
-        best = choose(least) or choose(0.6 * least) or choose(0.2)
+        best = choose(least, least)
+        if best is None:           # 框窄、纹路又斜，转正以后放不下这么大的一块。长边可以短到和短边差不多，短边尽量留着
+            short = min(w, h)
+            best = choose(0.3 * short / w, 0.3 * short / h) or choose(0.1 * short / w, 0.1 * short / h)
+            if best is None:
+                raise ValueError("可用的地方太窄，纹路又是斜的，转正以后放不下一块贴图。请把框画宽一点，或者用纹路摆正的照片")
         size = (min(opt.max_side, int(best[1] * k)), min(opt.max_side, int(best[2] * k)))
         band = (int(best[5] * k), int(best[6] * k))
         ox = min(best[3] * k, w - size[0] - band[0] - 1)
         oy = min(best[4] * k, h - size[1] - band[1] - 1)
         origin = np.floor(np.array([max(0, ox), max(0, oy)]))
     info["选区"] = {"起点像素": origin.tolist(), "贴图横向在照片里的倾斜角": round(turn, 2) if R[0, 1] else 0.0}
+    if min(size) < region.SMALLEST:
+        warnings.append(f"贴图只有 {size[0]}×{size[1]} 像素，平铺后重复会很明显。请把框画大一点"
+                        + ("，或者用纹路摆正的照片" if R[0, 1] else ""))
 
     mid = np.array([(w - 1) / 2, (h - 1) / 2])
 
@@ -713,7 +721,7 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
     if plan is None:
         route = "随机"
         small = np.sqrt(np.prod(plane.image.shape[:2]) / np.prod(rgb.shape[:2])) if free else 1.0
-        plan = _random_plan(plane, opt, info, timer, float(np.clip(0.30 / small, 0.40, 0.85)))
+        plan = _random_plan(plane, opt, info, warnings, timer, float(np.clip(0.30 / small, 0.40, 0.85)))
 
     (w, h), (bw, bh) = plan["size"], plan["band"]
     with timer.step("重采样"):
@@ -821,11 +829,13 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
                     guard = LINE_GUIDE * (1 - _find_holes(ext, plan, mean)[0])
                 else:
                     warnings.append("没有找到清楚的孔或突出结构，接缝按差异最小处理，没有设保护区域")
+    same = plan["cells"] is not None and "结构" not in info         # 每个重复都一样；砖和瓷砖不算，每块颜色本来就不同
     with timer.step("接缝"):
-        tile, guard_t, s = seam.make_tile(ext, (w, h), (bw, bh), guard, plan.get("grain"), plan["cells"] is not None)
+        tile, guard_t, s = seam.make_tile(ext, (w, h), (bw, bh), guard, plan.get("grain"), same)
         recipe |= {"左右接缝": s["seam_x"], "上下接缝": s["seam_y"]}
         if not plan.get("grain") and max(dose) > 0:
-            rest = lighting.settle(tile, *(min(v, 1.0) for v in dose), least=plan.get("longest", 0))
+            rest = lighting.settle(tile, *(min(v, 1.0) for v in dose), least=plan.get("longest", 0),
+                                   cells=plan["repeat"] if same else None)
             if rest is not None:
                 tile = lighting.apply_wrapped(tile, rest)
                 recipe["收尾增益"] = rest
