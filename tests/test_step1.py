@@ -303,10 +303,14 @@ def test_leftover_patches_are_evened_without_a_new_seam():
 
 
 def test_big_patterns_are_not_evened_away():
-    """大理石这类大块深浅就是花纹的材质保持原样。"""
-    a = cv2.GaussianBlur(np.random.default_rng(3).standard_normal((700, 900)).astype(np.float32), (0, 0), 45)
-    assert lighting.settle(rgb(0.5 + 0.12 * a / a.std() + 0.1 * (grain(700, 900) - 0.5))) is None
-    assert lighting.settle(rgb(grain(700, 900)), 0.0, 0.0) is None
+    """大理石这类大块深浅就是花纹的材质：只压掉横跨整张的一个来回，花纹的形状和深浅基本不变。"""
+    a = cv2.GaussianBlur(np.random.default_rng(3).standard_normal((700, 900)).astype(np.float32), (0, 0), 25)
+    stone = rgb(0.5 + 0.05 * a / a.std() + 0.1 * (grain(700, 900) - 0.5))
+    out = lighting.apply_wrapped(stone, lighting.settle(stone))
+    before, after = (np.log(cv2.GaussianBlur(v[..., 1], (0, 0), 8)) for v in (stone, out))
+    assert np.corrcoef(before.ravel(), after.ravel())[0, 1] > 0.93 and after.std() > 0.85 * before.std()
+    edge = [np.fft.fft2(v - v.mean())[[0, 1], [1, 0]] for v in (before, after)]
+    assert np.abs(edge[1]).max() < 0.2 * np.abs(edge[0]).max()
 
 
 def _squares(h, w, d=60):
@@ -430,3 +434,14 @@ def test_long_narrow_slanted_strip_gives_a_tile_or_a_plain_message(w, h, degrees
     else:
         assert min(r.tile.shape[:2]) >= 200 or any("重复会很明显" in s for s in r.warnings)
         assert min(r.tile.shape[:2]) > 60
+
+
+def test_wood_keeps_its_stripes_but_loses_shading_along_the_grain():
+    """木纹横着看宽窄深浅不一是花纹；顺着纹路方向一头亮一头暗是光线，平铺后会连成横带。"""
+    y, x = np.mgrid[0:600, 0:900].astype(np.float32)
+    stripes = np.exp(0.2 * np.sin(2 * np.pi * x / 900)) * np.exp(0.1 * np.sin(2 * np.pi * x / 30))
+    shade = np.exp(0.15 * np.cos(2 * np.pi * y / 600))
+    tile = np.repeat((0.3 * stripes * shade)[..., None], 3, 2).astype(np.float32)
+    out = lighting.apply_wrapped(tile, lighting.settle(tile, grain="竖向"))
+    left = np.log(out[..., 0] / (0.3 * stripes))
+    assert np.ptp(left) < 0.03

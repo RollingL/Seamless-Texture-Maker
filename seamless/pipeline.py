@@ -833,9 +833,9 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
     with timer.step("接缝"):
         tile, guard_t, s = seam.make_tile(ext, (w, h), (bw, bh), guard, plan.get("grain"), same)
         recipe |= {"左右接缝": s["seam_x"], "上下接缝": s["seam_y"]}
-        if not plan.get("grain") and max(dose) > 0:
+        if max(dose) > 0:
             rest = lighting.settle(tile, *(min(v, 1.0) for v in dose), least=plan.get("longest", 0),
-                                   cells=plan["repeat"] if same else None)
+                                   cells=plan["repeat"] if same else None, grain=plan.get("grain"))
             if rest is not None:
                 tile = lighting.apply_wrapped(tile, rest)
                 recipe["收尾增益"] = rest

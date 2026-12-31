@@ -164,11 +164,29 @@ def _drift(small, cells, light, tint):
     return np.clip(np.exp(-light * level[..., None] - tint * (out - level[..., None])), 0.6, 1.6).astype(np.float32)
 
 
-def settle(tile, light=1.0, tint=1.0, work=400, reach=0.06, least=0, cells=None):
+def _sway(v, grain=None):
+    """横跨整张贴图只起伏一个来回的那部分，平铺后的格子主要是它造成的。
+
+    木纹横着看，宽窄深浅本来就不同，只算顺着纹路方向的。
+    """
+    h, w = v.shape[:2]
+    F = np.fft.fft2(v, axes=(0, 1))
+    keep = np.zeros((h, w), np.float32)
+    keep[np.ix_((0, 1, -1), (0, 1, -1))] = 1
+    keep[0, 0] = 0
+    if grain == "竖向":
+        keep[:, 1:] = 0
+    elif grain == "横向":
+        keep[1:] = 0
+    return np.fft.ifft2(F * (keep if v.ndim == 2 else keep[..., None]), axes=(0, 1)).real
+
+
+def settle(tile, light=1.0, tint=1.0, work=400, reach=0.06, least=0, cells=None, grain=None):
     """成品上最后压平一次残留的缓慢明暗和偏色，它们平铺后会连成格子。
 
-    只用在细纹为主的材质（皮革、绒面、织物、磨砂膜）上：缓慢起伏和最细的纹理相比不到三分之一。
-    大理石、木纹这类材质，大块深浅就是花纹本身，保持原样；幻彩、双色这类颜色成块变化的，只压明暗不压颜色。返回缩小的三通道增益，不需要处理时返回 None。
+    细纹为主的材质（皮革、绒面、织物、磨砂膜），缓慢起伏和最细的纹理相比不到三分之一，可以放心全部压平。
+    大理石、木纹、幻彩膜这类材质，大块的深浅或颜色就是花纹本身，只压掉横跨整张贴图的那一个来回。
+    返回缩小的三通道增益，不需要处理时返回 None。
     """
     h, w = tile.shape[:2]
     k = max(1.0, min(h, w) / work)
@@ -200,14 +218,16 @@ def settle(tile, light=1.0, tint=1.0, work=400, reach=0.06, least=0, cells=None)
         power.append(float((prev - low).var()))
         prev = low
     s = near if least else max(near, 2.5 * sizes[int(np.argmax(power))])
-    if s > 0.2 * min(size):
+    dose = 0.0 if grain or s > 0.2 * min(size) else float(np.clip((0.44 - share) / 0.12, 0, 1))
+    whole = least == 0                                        # 规则花纹另有办法，见 _drift
+    if not whole and dose * max(light, tint) < 0.05:
         return first
-    dose = float(np.clip((0.44 - share) / 0.12, 0, 1))
-    light, tint = light * dose, tint * dose * float(np.clip((0.08 - stain) / 0.03, 0, 1))
-    if max(light, tint) < 0.05:
-        return first
-    level, colour = slow(s)
-    g = np.exp(light * (level.mean() - level)[..., None] + tint * (colour.mean(axis=(0, 1)) - colour))
+
+    def pick(v, near, dose):
+        return dose * (v - v.mean(axis=(0, 1))) + (whole and (1 - dose) * _sway(near, grain))
+    low, hue = slow(s) if dose else (level, colour)
+    g = np.exp(-light * pick(low, level, dose)[..., None]
+               - tint * pick(hue, colour, dose * float(np.clip((0.08 - stain) / 0.03, 0, 1))))
     return np.clip(g if first is None else g * first, 0.6, 1.6).astype(np.float32)
 
 
