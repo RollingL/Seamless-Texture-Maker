@@ -511,3 +511,31 @@ def test_grain_flag_reaches_both_choices(monkeypatch):
     monkeypatch.setattr(region.Match, "__init__", lambda self, p, cell, parallel=False: (seen.append(bool(parallel)), make(self, p, cell, parallel))[1])
     r = process(rgb(striped(700, 1000)), Options(route="随机"))
     assert seen == [True, True] and r.info["纹路走向"]["方向"] == "竖向"
+
+
+def test_surroundings_do_not_change_a_drawn_box():
+    """皮革放在木桌上拍，只框皮革：结果要和单独一张皮革照片一样，不能被桌面带偏。"""
+    y, x = np.mgrid[0:600, 0:900].astype(np.float32)
+    leather = rgb(0.4 + (grain(600, 900, coarse=1.5) - 0.5) * (0.5 + 1.2 * x / 900))
+    table = rgb(0.45 + 3 * (striped(1100, 1500) - 0.45))
+    table[250:850, 300:1200] = leather
+    assert region.nature(table) != region.nature(leather)
+    alone = process(leather, Options(route="随机", usable=(0, 0, 900, 600)))
+    boxed = process(table, Options(route="随机", usable=(300, 250, 1200, 850)))
+    assert boxed.tile.shape == alone.tile.shape and "纹路走向" not in boxed.info
+
+
+def test_narrow_strip_keeps_its_length():
+    """短边只有两百多像素的长条：长度照样用上，不能截成一小块。"""
+    r = process(rgb(grain(240, 1600)), Options(route="随机", whole=True))
+    assert r.tile.shape[1] > 900 and r.tile.shape[0] > 150
+
+
+def test_slanted_board_is_told_to_straighten():
+    """木板没摆正，转正后用不满：要说纹路斜了，不能说质感不均匀。"""
+    wood = rgb(striped(1500, 1500).T)
+    M = cv2.getRotationMatrix2D((750, 750), 9, 1.0)
+    wood = cv2.warpAffine(wood, M, (1500, 1500), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)
+    r = process(wood, Options(route="随机", usable=(200, 550, 1300, 890)))
+    assert "纹路走向" in r.info and not any("质感不太一致" in s for s in r.warnings)
+    assert any("纹路斜了" in s or "摆正" in s for s in r.warnings)

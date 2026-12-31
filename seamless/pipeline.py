@@ -386,7 +386,6 @@ def _lattice_plan(plane, opt, info, warnings, timer):
     return dict(size=size, exact=exact, band=band, locate=locate, cells=cells, origin=origin, dirs=dirs,
                 basis=B, repeat=(kx, ky), shortest=shortest, longest=max(a, b), step=max(8, int(min(a, b) / 4)))
 
-
 def _scale_spread(X, Y, s, ok):
     """照片各处的放大比例差多少：最大处和最小处之比减一。用平滑曲面算，不受局部误差影响。"""
     n = max(X.max() - X.min(), Y.max() - Y.min()) / 2 + 1e-9
@@ -398,7 +397,6 @@ def _scale_spread(X, Y, s, ok):
     area = np.sqrt(np.abs(dx[:, 0] * dy[:, 1] - dx[:, 1] * dy[:, 0]))
     lo, hi = np.percentile(area, (1, 99))
     return float(hi / max(lo, 1e-12) - 1)
-
 
 def _random_plan(plane, opt, info, warnings, timer, least, nature, own):
     """随机路线：在可用区域里挑大小和位置，让重叠带两侧尽量接近。
@@ -450,7 +448,6 @@ def _random_plan(plane, opt, info, warnings, timer, least, nature, own):
         def risk(*place):
             return match.risk(*place, k / cell)
 
-
         def choose(low_w, low_h, side=0, shape=99.0):
             """边长从整块缩到 low_w、low_h 倍。side 是最少多少像素，shape 是长边最多是短边的几倍。"""
             sizes, bands = [], []
@@ -469,6 +466,8 @@ def _random_plan(plane, opt, info, warnings, timer, least, nature, own):
         # 照片明暗差别大时，宁可小一点也要均匀；木纹有醒目的山形纹，太小了一眼就看出重复
         least = max(least, 0.55) if grain else least
         best = choose(least, least, region.SMALLEST)
+        if best is None and not R[0, 1]:                      # 可用的地方本来就窄：照样尽量用满，长条不要截短
+            best = choose(least, least)
         if best is None:           # 框窄、纹路又斜，转正以后放不下这么大的一块：长边缩到和短边差不多，短边尽量留着
             low = 0.1 * min(w, h) / w, 0.1 * min(w, h) / h
             best = choose(*low, region.SMALLEST, 3) or choose(*low, 0, 2) or choose(*low)
@@ -485,8 +484,10 @@ def _random_plan(plane, opt, info, warnings, timer, least, nature, own):
                         + ("请把框画大一点" if own and not opt.whole else "这张照片能用的地方太小，请换一张大一点的")
                         + ("，或者把纹路摆正再拍" if R[0, 1] else ""))
     elif own and max(size) < opt.max_side and size[0] * size[1] < 0.4 * w * h:
-        warnings.append(f"所选范围里各处质感不太一致，只取了其中约 {size[0] * size[1] / (w * h):.0%} 做贴图（照片上画出来的那块）。"
-                        "想用得更满，请选更均匀的地方")
+        share = f"{size[0] * size[1] / (w * h):.0%}"
+        warnings.append(f"纹路斜了 {abs(turn):.0f} 度，转正以后只用上了所选范围的约 {share}（照片上画出来的那块）。"
+                        "想用得更满，请把框的短边画宽一点，或者用纹路摆正的照片" if R[0, 1] else
+                        f"所选范围里各处质感不太一致，只取了其中约 {share} 做贴图（照片上画出来的那块）。想用得更满，请选更均匀的地方")
 
     mid = np.array([(w - 1) / 2, (h - 1) / 2])
 
@@ -495,7 +496,6 @@ def _random_plan(plane, opt, info, warnings, timer, least, nature, own):
         p = np.stack([u, v], -1) + origin
         return p if R[0, 1] == 0 else (p - mid) @ R.T + mid
     return dict(size=size, exact=size, band=band, locate=locate, cells=None, step=64, grain=grain)
-
 
 def _check_uniform(before, warnings):
     """照片本身的问题：偏色不均、部分虚焦或反光不同。这些靠算法补不回来，要提醒重拍。"""
@@ -521,7 +521,6 @@ def _check_uniform(before, warnings):
                         "可能是局部虚焦或反光造成的，建议重拍或换一块区域")
     return {"大范围颜色差": round(spread, 3), "清晰度差别倍数": round(ratio, 2)}
 
-
 def _cell_statistics(ext, plan):
     """把所有格子叠在一起求平均，得到孔或纱线的典型样子；再算出图案里有多少是严格重复的。"""
     h, w = ext.shape[:2]
@@ -546,7 +545,6 @@ def _cell_statistics(ext, plan):
     explained = float(fit[rest].var() / max(g[rest].var(), 1e-9)) if rest.mean() > 0.1 else 1.0
     return mean, explained
 
-
 def _hole_mask(mean):
     """平均格子里明显偏离底色的紧凑区域就是孔。返回 (格子里的孔, 占比, 孔中心)。"""
     base = np.median(mean)
@@ -556,7 +554,6 @@ def _hole_mask(mean):
     m = dev * np.sign(amp) > 0.4 * abs(amp)
     return m, float(m.mean()), np.sign(amp), abs(float(amp))
 
-
 def _holes_per_cell(mean):
     """花纹重复一次里有几个孔。大小孔交替、孔成对排列时不止一个，那时“最近的孔距”不等于重复一次的距离。"""
     n = mean.shape[0]
@@ -564,7 +561,6 @@ def _holes_per_cell(mean):
     _, _, stat, centre = cv2.connectedComponentsWithStats(m, connectivity=8)
     inside = ((centre[1:] >= n) & (centre[1:] < 2 * n)).all(axis=1)
     return int((inside & (stat[1:, 4] > 0.1 * stat[1:, 4].max(initial=1))).sum())
-
 
 def _connected(m):
     """这块结构和相邻格子里的连成一片吗？是就说明它是缝线，不是孔。"""
@@ -580,7 +576,6 @@ def _connected(m):
             if ev[1] > 0.6 * n and ev[1] > 3.5 * ev[0]:
                 return True
     return False
-
 
 def _find_holes(ext, plan, mean):
     """在拉直后的图里逐个找出孔的实际范围（而不是按理想位置画圆）。"""
@@ -613,14 +608,12 @@ def _find_holes(ext, plan, mean):
     centre = np.angle(zc) / (2 * np.pi)
     return hole.astype(np.float32), guard.astype(np.float32), centre
 
-
 def _use_area(opt, area, spread, rgb, info):
     """采用推荐的区域。整张照片都均匀时不必裁。"""
     H, W = rgb.shape[:2]
     info["推荐区域"] = {"左上右下像素": [int(v) for v in area], "占照片": round((area[2] - area[0]) * (area[3] - area[1]) / (H * W), 2),
                     "起伏分": spread}
     return opt if area == (0, 0, W, H) else replace(opt, usable=area)
-
 
 def _light_plane(rgb, opt, strength, timer):
     """取出要处理的平面，匀光、校正偏色。返回 (平面, 缩小的增益图, 分析范围像素, (匀光强度, 偏色强度))。
@@ -653,7 +646,6 @@ def _light_plane(rgb, opt, strength, timer):
             gain = gain * t
     return plane, gain, scale, (strength, tint)
 
-
 def _period(rgb):
     """整张照片里花纹的重复间距（像素）。没有可靠的重复就返回 None。"""
     try:
@@ -662,7 +654,6 @@ def _period(rgb):
         return None
     short, long = np.sort(np.linalg.norm(found.basis, axis=0))
     return float(long) if lat.is_regular(found.strength, found.support) and short >= FINE_PATTERN else None
-
 
 def _try_lattice(plane, opt, info, warnings, timer):
     """按规则或混合路线规划。返回 (方案, 没做成的原因)，两者只有一个不是 None。"""
@@ -675,7 +666,6 @@ def _try_lattice(plane, opt, info, warnings, timer):
         info.pop("拉直前的变形像素", None)
         return None, e
 
-
 def _without_lattice(e, opt, warnings):
     """格子路线做不成：指定了路线，或花纹很明显，就停下来说清楚；否则改走随机路线。"""
     if isinstance(e, np.linalg.LinAlgError):
@@ -686,7 +676,6 @@ def _without_lattice(e, opt, warnings):
         raise e
     if e.seen:
         warnings.append(f"照片里有重复花纹，但没法按格子对齐（{e}）。已改按随机纹理处理，花纹在接缝处可能对不上")
-
 
 def process(photo, opt: Options, flat=None, timer=None) -> Result:
     timer = timer or Timer()
@@ -734,7 +723,8 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
         route = "随机"
         small = np.sqrt(np.prod(plane.image.shape[:2]) / np.prod(rgb.shape[:2])) if free else 1.0
         with timer.step("选区"):
-            nature = region.nature(rgb)
+            # 自己画的框、四个角：只看里面，周围的桌面不能影响结果
+            nature = region.nature(rgb if free or opt.whole else plane.image)
         # 使用者自己定的范围，尽量用满
         plan = _random_plan(plane, opt, info, warnings, timer, float(np.clip(0.30 / small, 0.40 if free else 0.60, 0.85)), nature, not free)
 
@@ -935,7 +925,6 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
     info["分析平面像素"] = [analysis_shape[1], analysis_shape[0]]
     return Result(tile, before, route, info, s["source"], s["mixed"], hole, poly, gain, warnings, recipe)
 
-
 def _worst(s, spot, size, band):
     """接缝最可疑的位置：有质感突变就看突变最大的地方，否则看局部跳变最大的地方。"""
     def peak(v):
@@ -948,7 +937,6 @@ def _worst(s, spot, size, band):
     if gx >= gy:
         return [int(s["seam_x"][y]), y % size[1]]
     return [x, int(s["seam_y"][x])]
-
 
 def _compose(ext, source, size):
     """按接缝的来源标记，把扩展图上的蒙版拼到贴图上。"""
