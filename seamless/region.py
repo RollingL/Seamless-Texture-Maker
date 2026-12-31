@@ -12,6 +12,7 @@ from .color import LUMA
 
 CELLS = 56                 # 短边大约分成这么多格
 LEAST = 0.30               # 推荐区域的边长不小于照片的这个比例
+SMALLEST = 200             # 照片和区域的边长至少要这么多像素
 BANDS = (1.0, 2.5, 6.0, 14.0)
 SHARE = {"细节": (0.40, 0.30, 0.15, 0.15)}       # 最细的两档反映清晰度，拼在一起最显眼
 # 每项在区域里起伏这么多，算 1 分
@@ -72,11 +73,18 @@ def _odd(maps):
     return bad
 
 
+def check_size(rgb):
+    H, W = rgb.shape[:2]
+    if min(H, W) < SMALLEST:
+        raise ValueError(f"照片太小（{W}×{H}），宽和高都至少要 {SMALLEST} 像素")
+
+
 def recommend(rgb, need=(0, 0)):
     """返回 ((x0, y0, x1, y1), 起伏分)，原图像素。整张都均匀时就是整张照片。
 
     need 是至少要有的宽和高：规则花纹要留够重复次数。起伏分越小越均匀，2 以上说明照片哪里都不太均匀。
     """
+    check_size(rgb)
     H, W = rgb.shape[:2]
     c, maps = measure(rgb)
     nh, nw = maps["明暗"][0].shape
@@ -96,7 +104,7 @@ def recommend(rgb, need=(0, 0)):
         for fw in np.linspace(1, LEAST, 15):
             h, w = max(4, round(nh * fh)), max(4, round(nw * fw))
             if not 0.33 <= h / w <= 3 and (fh < 1 and fw < 1) or w * c < min(need[0], (nw - 1) * c) \
-                    or h * c < min(need[1], (nh - 1) * c):
+                    or h * c < min(need[1], (nh - 1) * c) or w < nw and w * c < SMALLEST or h < nh and h * c < SMALLEST:
                 continue
             Y, X = np.meshgrid(np.arange(nh - h + 1), np.arange(nw - w + 1), indexing="ij")
             n = h * w

@@ -12,8 +12,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import (QLockFile, QObject, QProcess, QProcessEnvironment, QRunnable, QStandardPaths, QThreadPool, Signal,
-                            Slot)
+from PySide6.QtCore import (QLockFile, QObject, QProcess, QProcessEnvironment, QRunnable, QStandardPaths, Qt, QThreadPool,
+                            Signal, Slot)
 
 from seamless import imageio, preview, region
 from seamless.__main__ import explain
@@ -89,7 +89,10 @@ class Pool:
     def busy(self, name):
         return name in self.now
 
-    def finish(self):
+    def finish(self, forget=False):
+        """等线程都跑完。forget：窗口要关了，还没送到的消息一概不理。"""
+        if forget:
+            self.now.clear()
         self.pool.waitForDone()
 
 
@@ -132,8 +135,13 @@ def export(folder, path, bits):
     try:
         imageio.write(parts[0], tile)
         parts[1].write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        parts[0].replace(path)
+        old = side.read_bytes() if side.exists() else None
         parts[1].replace(side)
+        try:
+            parts[0].replace(path)
+        except OSError:                                          # 贴图正被别的软件打开：JSON 也退回原样，两个文件始终配套
+            side.unlink() if old is None else side.write_bytes(old)
+            raise
     finally:
         for p in parts:
             p.unlink(missing_ok=True)
@@ -208,7 +216,8 @@ class Job(QObject):
         self.process.setWorkingDirectory(str(ROOT))
         self.process.readyReadStandardOutput.connect(self._read)
         self.process.finished.connect(self._finished)
-        self.process.errorOccurred.connect(self._broken)
+        # 启动失败的信号在 start() 里面就发出来了，那时窗口还没接上，所以晚一步再送
+        self.process.errorOccurred.connect(self._broken, Qt.ConnectionType.QueuedConnection)
         exe = Path(sys.executable)
         if exe.name.lower() == "pythonw.exe":                 # 便携包里界面用 pythonw 启动，它没有标准输出
             exe = exe.with_name("python.exe")
@@ -228,8 +237,8 @@ class Job(QObject):
                 self.progress.emit(m["进度"], m.get("步骤", ""))
 
     def cancel(self):
-        if not self.over:
-            self.stopping = True
+        self.stopping = True
+        if not self.over:                                        # 已经算完、正在读结果时，读完再丢掉
             self.process.kill()
 
     def _broken(self, e):

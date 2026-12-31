@@ -57,9 +57,9 @@ class Canvas(QWidget):
         self.fitting = True                                 # 窗口大小变化时跟着缩放
         self._pan = None
         self.setMouseTracking(True)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.WheelFocus)      # 滚轮放大以后，马上就能按 0 和 1
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setMinimumSize(280, 240)
+        self.setMinimumSize(280, 120)
 
     def sizeHint(self):
         return QSize(720, 640)
@@ -130,6 +130,9 @@ class Canvas(QWidget):
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def mouseMoveEvent(self, e):
+        if self._pan and not e.buttons():                   # 拖动时弹出了提示窗，松手没收到
+            self._pan = None
+            self.unsetCursor()
         if self._pan:
             start, centre = self._pan
             self.centre = centre - (e.position() - start) / self.k()
@@ -205,6 +208,7 @@ class PhotoView(Canvas):
         self.corners = None                # 四个 [x, y]
         self.ruler = None                  # (x0, y0, x1, y1)
         self.polygon = None                # 贴图实际取自哪里
+        self.use_corners = self.use_ruler = False           # 右侧还开着这两项吗；关掉了就不在照片上画
         self._grab = None
         self._mouse = None
 
@@ -289,6 +293,9 @@ class PhotoView(Canvas):
 
     def mouseMoveEvent(self, e):
         self._mouse = e.position()
+        if self._grab and not e.buttons() & Qt.MouseButton.LeftButton:      # 拖动时弹出了提示窗，松手没收到
+            self._undo()
+            self.update()
         if not self._grab:
             if self.image and self.tool != "看图" and not self._pan:
                 k = self._hit(e.position())
@@ -356,6 +363,8 @@ class PhotoView(Canvas):
     def mouseDoubleClickEvent(self, e):
         if self.tool == "看图":
             super().mouseDoubleClickEvent(e)
+        else:                                                # 微调一下马上再按住，也算普通的按下
+            self.mousePressEvent(e)
 
     # 绘制
     def draw(self, p):
@@ -389,12 +398,12 @@ class PhotoView(Canvas):
             path.addPolygon(QPolygonF([self.to_screen(QPointF(x, y)) for x, y in self.polygon]))
             path.closeSubpath()
             _stroke(p, path, QColor(255, 214, 64), 1.4)
-        if self.corners and self.tool in ("四角", "看图"):
+        if self.corners and (self.tool == "四角" or self.tool == "看图" and self.use_corners):
             path = QPainterPath()
             path.addPolygon(QPolygonF([self.to_screen(QPointF(x, y)) for x, y in self.corners]))
             path.closeSubpath()
             _stroke(p, path)
-        if self.ruler and self.tool in ("量长度", "看图"):
+        if self.ruler and (self.tool == "量长度" or self.tool == "看图" and self.use_ruler):
             path = QPainterPath(self.to_screen(QPointF(*self.ruler[:2])))
             path.lineTo(self.to_screen(QPointF(*self.ruler[2:])))
             _stroke(p, path, WARN)

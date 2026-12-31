@@ -204,3 +204,60 @@ def test_huge_tiff_is_refused_before_reading(tmp_path):
             t.pages[0].tags[tag].overwrite(30000)
     with pytest.raises(ValueError, match="图片太大"):
         imageio.load(tmp_path / "a.tif")
+
+
+@pytest.mark.parametrize("w,h", [(200, 200), (210, 210), (205, 300), (400, 400), (853, 640), (640, 300)])
+def test_small_photos_never_get_an_impossible_region(w, h):
+    v = grain(h, w) + 0.25 * np.linspace(-1, 1, w)[None] ** 3                       # 左右明暗不匀，容易推荐出很小的一块
+    (x0, y0, x1, y1), _ = region.recommend(rgb(v))
+    assert min(x1 - x0, y1 - y0) >= 200
+
+
+def test_too_small_photos_are_explained():
+    for w, h in ((150, 150), (3000, 10), (199, 900)):
+        with pytest.raises(ValueError, match="照片太小"):
+            process(np.full((h, w, 3), 0.3, np.float32), Options())
+
+
+def holes(kind, w=1100, h=900, d=60):
+    """正拍的打孔皮革，10 像素/mm。返回照片和花纹重复一次的最短距离（毫米）。"""
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    m = np.zeros((h, w), np.float32)
+    for i in range(-1, w // d + 2):
+        for j in range(-1, h // d + 2):
+            r = 7 if kind == "大小孔" and (i + j) % 2 else 12
+            m = np.maximum(m, 1 / (1 + np.exp(np.clip((np.hypot(x - i * d, y - j * d) - r) / 0.8, -50, 50))))
+    v = grain(h, w, 1, 2.5)
+    return rgb(v * (1 - m) + 0.06 * m), d / 10 * (2 ** 0.5 if kind == "大小孔" else 1)
+
+
+@pytest.mark.parametrize("kind", ["一样大", "大小孔"])
+def test_hole_pitch_warns_when_a_repeat_has_several_holes(kind):
+    p, repeat = holes(kind)
+    r = process(p, Options(period_mm=repeat, whole=True))
+    assert r.info["毫米"]["宽"] == pytest.approx(r.info["像素"]["宽"] / 10, rel=0.005)
+    assert any("不止一个孔" in w for w in r.warnings) == (kind == "大小孔")
+
+
+def test_warnings_describe_the_final_area_only():
+    """第一次推荐的区域重复不够、换了一块以后，不能还留着第一块的提醒。"""
+    p, _ = holes("一样大", 1300, 1100, 70)
+    r = process(p, Options(px_per_mm=10))
+    many = [w for w in r.warnings if "重复单元偏少" in w]
+    few = min(r.info["选区"]["横向单元数"], r.info["选区"]["纵向单元数"])
+    assert len(many) == (few < 6), (r.info["选区"], r.warnings)
+    assert len(r.warnings) == len(set(r.warnings))
+
+
+def test_tint_follows_a_hand_set_light_strength_on_scans():
+    v, x = grain(500, 700), np.linspace(-0.5, 0.5, 700)[None, :, None]
+    p = rgb(v) * (1 + 0.2 * x) * (1 + 0.15 * x * np.array([1, 0, -1], np.float32))
+    for light, tint in ((1.0, 1.0), (0.5, 0.5), (0.0, 0.0)):
+        done = process(p.astype(np.float32), Options(route="随机", whole=True, scanned=True, light=light)).info["光照校正"]
+        assert (done["强度"], done["偏色校正强度"]) == (light, tint)
+
+
+def test_zero_strength_is_written_down(shot, tmp_path):
+    job.run(next(shot.glob("*.png")), tmp_path / "o", {"路线": "随机", "光照强度": "0", "偏色校正": "0"})
+    used = json.loads(next((tmp_path / "o").glob("*_无缝.json")).read_text("utf-8"))["处理参数"]
+    assert used["light"] == 0 and used["tint"] == 0

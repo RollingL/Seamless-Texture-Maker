@@ -91,7 +91,7 @@ def make_record(photo, opt, res, tile_name, bits=16):
         "颜色": {"编码": "sRGB", "位深": bits, "原图颜色配置": photo.color.get("名称"),
                "换算": photo.color.get("方式", "没有配置，按 sRGB 读取")},
         "原图": {"文件": photo.path.name, "像素": list(photo.size), "位深": photo.bits, "SHA256": photo.sha256},
-        "处理参数": {k: v for k, v in vars(opt).items() if v not in (None, "", False)},
+        "处理参数": {k: v for k, v in vars(opt).items() if v is not None and v is not False and v != ""},
         "测量结果": {k: v for k, v in res.info.items()
                  if k not in ("像素", "毫米", "每毫米像素", "标定", "路线")},
         "提醒": photo.notes + res.warnings,

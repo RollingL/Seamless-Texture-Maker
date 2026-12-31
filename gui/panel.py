@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import math
+import re
+import unicodedata
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QLocale, Qt, QTimer, Signal
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
                                QLabel, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider, QVBoxLayout, QWidget)
 
@@ -11,30 +13,75 @@ AREAS = ("自动推荐", "自己画框", "整张照片")
 SCALES = ("不标定", "扫描分辨率", "量一段长度", "最近的孔距")
 ROUTES = (("自动判断", "自动"), ("规则：织物、碳纤维、冲孔板", "规则"), ("混合：打孔皮革、砖墙", "混合"), ("随机：皮革、麂皮、石材、木纹", "随机"))
 
+FLAT_TIP = "同样的灯光、机位和曝光下，拍一张铺满画面的灰卡或白纸，用它校正光线最准"
+
 
 def _numbers(values):
     return ",".join(f"{v:g}" if abs(v) < 1e5 else str(round(v)) for v in (round(float(v), 1) for v in values))
 
 
+def breakable(name):
+    """文件名里没有空格时不会换行，会把面板撑宽。在 _ 和 . 后面放看不见的换行点。"""
+    return re.sub(r"([_.])", "\\1\u200b", name)
+
+
 def label(text, name=None, wrap=True):
     w = QLabel(text)
     w.setWordWrap(wrap)
+    w.setMinimumWidth(1)
     if name:
         w.setObjectName(name)
     return w
 
 
 class Number(QDoubleSpinBox):
-    """数字框。提示文字其实占着框里的位置，所以点进来时先全选，直接打字就会替换掉它。"""
+    """数字框。提示文字和单位也占着框里的位置，所以点一下先全选，直接打字就会换成新数字。"""
+
+    def __init__(self):
+        super().__init__()
+        plain = QLocale.c()                             # 小数点固定是“.”，不认千位分隔符
+        plain.setNumberOptions(QLocale.NumberOption.OmitGroupSeparator | QLocale.NumberOption.RejectGroupSeparator)
+        self.setLocale(plain)
+        self._selected = False
+        self.lineEdit().installEventFilter(self)
+
+    def _settled(self):
+        """框里是已经算数的数字或提示文字，不是正输入到一半。"""
+        return self.text() in (self.specialValueText(), self.textFromValue(self.value()) + self.suffix())
+
+    def _plain(self, text):
+        """中文输入法打出的全角数字和句号，换成普通数字和小数点。逗号后面正好三位的是千位分隔，否则也当小数点。"""
+        if text == self.specialValueText():
+            return text
+        text = unicodedata.normalize("NFKC", text).replace("。", ".")
+        return re.sub(r",(?=\d{3}(?!\d))", "", text).replace(",", ".")
+
+    def validate(self, text, pos):
+        return super().validate(self._plain(text), pos)[0], text, pos
+
+    def valueFromText(self, text):
+        return super().valueFromText(self._plain(text))
+
+    def eventFilter(self, o, e):
+        if e.type() == QEvent.Type.MouseButtonPress:
+            self._selected = self.lineEdit().hasSelectedText()
+        elif e.type() == QEvent.Type.MouseButtonRelease and not self._selected and self._settled() and not self.lineEdit().hasSelectedText():
+            QTimer.singleShot(0, self.selectAll)        # 已经全选时再点一下，是想把光标放进去改其中一位
+        return super().eventFilter(o, e)
 
     def focusInEvent(self, e):
         super().focusInEvent(e)
         QTimer.singleShot(0, self.selectAll)
 
     def keyPressEvent(self, e):
-        if e.text() and self.text() == self.specialValueText():
+        digit = self._plain(e.text()) in tuple("0123456789.")
+        if digit and self.text() == self.specialValueText():
             self.selectAll()
+        before, whole = self.text(), self._settled() and not self.lineEdit().hasSelectedText()
         super().keyPressEvent(e)
+        if digit and whole and self.text() == before:   # 光标停在单位后面之类的地方，字打不进去：当作要换一个数字
+            self.selectAll()
+            super().keyPressEvent(e)
 
     def wheelEvent(self, e):                           # 滚动面板时不误改数字
         e.ignore()
@@ -129,6 +176,8 @@ class Panel(QWidget):
         self._result()
         self.box.addStretch(1)
         outer.addWidget(self._run())
+        for w in self.findChildren(QComboBox):          # 滚动面板时，鼠标碰到下拉框不能改掉选项
+            w.wheelEvent = lambda e: e.ignore()
         self._sync()
 
     # 各段控件
@@ -229,7 +278,6 @@ class Panel(QWidget):
         row = QHBoxLayout()
         self.flat = ""
         self.flat_pick = QPushButton("选灰卡照片…")
-        self.flat_pick.setToolTip("同样的灯光、机位和曝光下，拍一张铺满画面的灰卡或白纸，用它校正光线最准")
         self.flat_clear = QPushButton("不用")
         self.flat_pick.clicked.connect(self._pick_flat)
         self.flat_clear.clicked.connect(lambda: self._set_flat(""))
@@ -350,7 +398,7 @@ class Panel(QWidget):
             "不标定": "不知道尺寸也能做，只是在 VRED 里要自己试大小",
             "扫描分辨率": "扫描时选的分辨率。只适合平板扫描仪",
             "量一段长度": "在照片上沿着尺子或已知的边拖一条线，再填真实长度。两端可以再细调",
-            "最近的孔距": "量离得最近的两个孔的中心距离。错行排列时，最近的常常是斜着的两个"}[kind])
+            "最近的孔距": "量离得最近的两个孔的中心距离。错行排列时，最近的常常是斜着的两个。大小孔交替的，量到下一个一样大的孔"}[kind])
         area = AREAS[self.area.currentIndex()]
         self.area_say.setText("取四个角围成的范围" if self.corner_on.isChecked() and area != "自己画框" else {
             "自动推荐": "程序挑了一块又大又均匀的，照片上的虚线框就是。规则花纹会再放大到够重复",
@@ -358,7 +406,8 @@ class Panel(QWidget):
             else "在照片上拖出一个框，拖边和角可以调整。避开反光、阴影和虚焦的地方",
             "整张照片": "整张都用。只适合从头到尾都均匀的照片"}[area])
         name = self.flat.replace("\\", "/").rsplit("/", 1)[-1]
-        self.flat_pick.setText(f"灰卡：{name}" if name else "选灰卡照片…")
+        self.flat_pick.setText(self.flat_pick.fontMetrics().elidedText(f"灰卡：{name}", Qt.TextElideMode.ElideMiddle, 200) if name else "选灰卡照片…")
+        self.flat_pick.setToolTip(f"{self.flat}\n\n{FLAT_TIP}" if name else FLAT_TIP)
         self.flat_clear.setVisible(bool(name))
 
     # 设置的存取
@@ -381,8 +430,10 @@ class Panel(QWidget):
             if not (points(d["画的框"], 4) and points(d["量的线"], 4) and points(corners and sum(corners, []), 8)):
                 return
             numbers = [float(d[k]) for k in ("宽", "高", "dpi", "长度", "孔距")]
+            if not all(map(math.isfinite, numbers)):
+                return
             choices = [int(d[k]) for k in ("取哪一块", "单位", "尺寸怎么来")]
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             return
         self.region = d["画的框"] and tuple(d["画的框"])
         self.corners, self.ruler = corners, d["量的线"] and tuple(d["量的线"])
@@ -450,8 +501,7 @@ class Panel(QWidget):
             size = nums("四角宽高毫米") or nums("四角宽高比")
             self.cw.setValue(size[0] if size else 0)
             self.ch.setValue(size[1] if size else 0)
-            if size:
-                self.unit.setCurrentIndex(0 if s.get("四角宽高毫米") else 1)
+            self.unit.setCurrentIndex(1 if s.get("四角宽高比") else 0)
             self.ruler = tuple(nums("量长度")) if s.get("量长度") else None
             kind = "扫描分辨率" if s.get("每毫米像素") else "量一段长度" if self.ruler else "最近的孔距" if s.get("最短孔距毫米") else "不标定"
             self.scale.setCurrentIndex(SCALES.index(kind))
@@ -473,7 +523,8 @@ class Panel(QWidget):
 
     def tell_photo(self, about, notes):
         """照片的基本情况，和需要注意的地方。"""
-        self.about.setText(about)
+        self.about.setText(breakable(about))
+        self.about.setToolTip(about)
         self.notes.setText("\n".join(notes))
         self.notes.setVisible(bool(notes))
 

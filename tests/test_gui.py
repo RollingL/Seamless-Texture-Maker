@@ -13,6 +13,7 @@ from PIL import Image
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 from PySide6.QtCore import QPoint, QPointF, QSettings, QSysInfo, Qt, QTimer             # noqa: E402
+from PySide6.QtGui import QInputMethodEvent, QMouseEvent               # noqa: E402
 from PySide6.QtTest import QTest                                       # noqa: E402
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox   # noqa: E402
 
@@ -103,6 +104,19 @@ def drag(view, a, b):
     QApplication.processEvents()
 
 
+def names(monkeypatch, *files):
+    """保存窗口依次返回这些文件名，用完以后当作点了取消。"""
+    left = list(files)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(left.pop(0)) if left else "", ""))
+
+
+def click(w, x, y):
+    """从窗口系统那一层点一下，和真的鼠标走同一条路。"""
+    at = w.mapTo(w.window(), QPoint(x, y))
+    QTest.mouseClick(w.window().windowHandle(), LEFT, pos=at)
+    QTest.qWait(20)
+
+
 def test_open_process_export(win, tmp_path, monkeypatch, said):
     f = photo(tmp_path)
     before = hashlib.sha256(f.read_bytes()).hexdigest()
@@ -119,7 +133,7 @@ def test_open_process_export(win, tmp_path, monkeypatch, said):
         assert out.dtype == bits and out.shape[:2] == (record["像素"]["高"], record["像素"]["宽"]) and record["贴图"] == name
         (tmp_path / name).with_suffix(".json").unlink()
         win.tell("")
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(f), ""))
+    names(monkeypatch, f)
     win.export()                                                      # 不许盖掉原图
     assert "原来的照片" in said.text[-1] and hashlib.sha256(f.read_bytes()).hexdigest() == before
 
@@ -353,10 +367,12 @@ def test_export_asks_before_covering_a_strange_json(win, tmp_path, said, monkeyp
     opened(win, photo(tmp_path))
     processed(win)
     (tmp_path / "门.json").write_text('{"别的软件": 1}', encoding="utf-8")
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(tmp_path / "门.png"), ""))
+    names(monkeypatch, tmp_path / "门.png", tmp_path / "窗.png")
     said.press = "不盖，换个名字"
-    win.export()
-    assert not win.pool.busy("导出") and "别的软件" in (tmp_path / "门.json").read_text("utf-8") and not (tmp_path / "门.png").exists()
+    win.export()                                                     # 会再问一次文件名
+    wait(lambda: not win.pool.busy("导出"))
+    assert "别的软件" in (tmp_path / "门.json").read_text("utf-8") and not (tmp_path / "门.png").exists()
+    assert (tmp_path / "窗.png").exists() and json.loads((tmp_path / "窗.json").read_text("utf-8"))["贴图"] == "窗.png"
     win.panel.route.setCurrentIndex(3)                               # 设置改过没重算：也要先问
     said.press = "取消"
     win.export()
@@ -434,3 +450,235 @@ def test_compare_and_overlays_draw(win, tmp_path):
     win._spot()
     v.repeat(5)
     assert v.k() < 1
+
+
+def test_scrolling_the_panel_never_changes_a_setting(win, tmp_path):
+    """滚轮从窗口系统那一层送进去：面板滚动时鼠标会碰到下拉框、滑块和数字框。"""
+    win.resize(1200, 640)
+    opened(win, photo(tmp_path))
+    QApplication.processEvents()
+    before, bar = win.panel.settings(), win.panel.scroll.verticalScrollBar()
+    seen = set()
+    for y in range(40, 520, 30):
+        bar.setValue(0)
+        at = win.panel.mapTo(win, QPoint(160, y))
+        for _ in range(7):
+            QTest.wheelEvent(win.windowHandle(), QPointF(at), QPoint(0, -120))
+            QApplication.processEvents()
+        seen.add(bar.value())
+        assert win.panel.settings() == before and win.panel.area.currentIndex() == 0 and win.panel.scale.currentIndex() == 0
+    assert bar.maximum() > 0 and bar.maximum() in seen
+
+
+def test_clicking_the_same_box_again_and_typing_replaces_it(win, tmp_path, app):
+    opened(win, photo(tmp_path))
+    app.setActiveWindow(win)
+    win.panel.scale.setCurrentIndex(3)
+    box = win.panel.pitch
+    QApplication.processEvents()
+    for x, keys, want in ((10, "80", 80), (15, "100", 100), (150, "7.5", 7.5), (box.width() - 40, "12.25", 12.25)):
+        click(box.lineEdit(), min(x, box.lineEdit().width() - 5), 10)
+        QTest.keyClicks(box, keys)
+        win.panel.commit()                                           # 光标还留在框里
+        QTest.qWait(450)                                             # 隔开一点，免得算成双击
+        assert box.value() == pytest.approx(want), (x, keys)
+    box.lineEdit().setCursorPosition(len(box.text()))                # 用键盘把光标移到单位后面再打字
+    QTest.keyClicks(box, "31")
+    win.panel.commit()
+    assert box.value() == 31
+
+
+def test_chinese_input_method_numbers(app):
+    p = Panel()
+    for typed, want in (("12。5", 12.5), ("１２．５", 12.5), ("12,5", 12.5), ("1,200", 1200), ("８０", 80)):
+        p.length.setValue(0)
+        p.length.selectAll()
+        for c in typed:
+            e = QInputMethodEvent()
+            e.setCommitString(c)
+            QApplication.sendEvent(p.length.lineEdit(), e)
+        p.commit()
+        assert p.length.value() == pytest.approx(want), typed
+
+
+def test_number_keys_after_starting_go_to_the_picture(win, tmp_path, app):
+    """填完数字按 F5，算完按 1 是想看原始大小，不能打进数字框。"""
+    opened(win, photo(tmp_path))
+    app.setActiveWindow(win)
+    win._pick_tool("量长度", True)
+    drag(win.photo_view, (100, 100), (700, 100))
+    click(win.panel.length.lineEdit(), 20, 10)
+    QTest.keyClicks(win.panel.length, "80")
+    win.start()
+    wait(lambda: win.job is None)
+    QTest.keyClick(app.focusWidget(), Qt.Key.Key_1)
+    win.panel.commit()
+    assert win.panel.length.value() == 80 and win.tile_view.scale == pytest.approx(1) and win.used == win.panel.settings()
+
+
+def test_reopening_the_current_project_saves_first(win, tmp_path, said):
+    opened(win, photo(tmp_path))
+    processed(win)
+    win._write(tmp_path / "a.seamless")
+    win.panel.route.setCurrentIndex(3)
+    said.press = "保存"
+    win.open(str(tmp_path / "a.seamless"))
+    wait(lambda: not win.opening and not win.job)
+    assert len(said.text) == 1 and win.panel.settings()["路线"] == "随机" == project.load(tmp_path / "a.seamless")[0]["设置"]["路线"]
+
+
+def test_closing_while_a_project_opens_is_quiet(app, temp, tmp_path, said, win):
+    opened(win, photo(tmp_path, 1800, 1400))
+    processed(win)
+    win._write(tmp_path / "a.seamless")
+    w = Window()
+    w.show()
+    w.open(str(tmp_path / "a.seamless"))
+    assert w.opening and w.close()
+    QTest.qWait(300)
+    assert not w.job and not said.text and not w.room.path.exists()
+
+
+def test_box_being_drawn_survives_the_result(win, tmp_path):
+    opened(win, photo(tmp_path))
+    v = win.photo_view
+    win.start()
+    win._pick_tool("区域")
+    at = lambda x, y: v.to_screen(QPointF(x, y)).toPoint()
+    QTest.mousePress(v, LEFT, pos=at(150, 120))
+    QTest.mouseMove(v, at(750, 560))
+    wait(lambda: win.job is None)                                    # 停住不动，这时算完了
+    QTest.mouseRelease(v, LEFT, pos=at(750, 560))
+    assert np.abs(np.subtract(win.panel.region, (150, 120, 750, 560))).max() < 4 and "可用区域" in win.panel.settings()
+
+
+def test_settings_wait_until_the_photo_is_open(win, tmp_path):
+    assert not win.panel.route.isEnabled()
+    f = photo(tmp_path)
+    win.open(str(f))
+    assert not win.panel.route.isEnabled()
+    wait(lambda: win.photo)
+    assert win.panel.route.isEnabled()
+
+
+def test_worker_that_cannot_start_is_explained(win, tmp_path, said, monkeypatch):
+    opened(win, photo(tmp_path))
+    monkeypatch.setattr(tasks.sys, "executable", str(tmp_path / "没有这个程序"))
+    win.start()
+    wait(lambda: win.job is None, 5)
+    assert "启动不了" in said.text[-1] and win.panel.go.isEnabled()
+
+
+def test_cancel_while_the_result_is_being_read(win, tmp_path, monkeypatch):
+    opened(win, photo(tmp_path))
+    processed(win)
+    first, read = win.result, tasks.open_result
+    monkeypatch.setattr(tasks, "open_result", lambda d: (time.sleep(0.3), read(d))[1])
+    win.start()
+    wait(lambda: win.pool.busy("结果"))
+    win.stop()
+    wait(lambda: win.job is None)
+    assert win.result is first and "已取消" in win.say.text() and len([p for p in win.room.path.iterdir() if p.is_dir()]) == 1
+
+
+def test_switched_off_marks_are_not_drawn(win, tmp_path):
+    opened(win, photo(tmp_path))
+    v, p = win.photo_view, win.panel
+    plain = v.grab().toImage()
+    win._pick_tool("四角", True)
+    p.unit.setCurrentIndex(1)                                        # 四角填毫米时，量的长度用不上
+    win._pick_tool("量长度", True)
+    drag(v, (100, 300), (700, 300))
+    win._pick_tool("看图")
+    assert v.use_corners and v.use_ruler and v.grab().toImage() != plain
+    p.corner_on.setChecked(False)
+    p.scale.setCurrentIndex(0)
+    assert v.grab().toImage() == plain
+
+
+def test_drag_ends_even_when_the_release_got_lost(win, tmp_path):
+    """拖动时弹出提示窗，松手的消息会被它挡掉。"""
+    opened(win, photo(tmp_path))
+    v = win.photo_view
+    win._pick_tool("区域")
+    before = v.region
+    QTest.mousePress(v, LEFT, pos=v.to_screen(QPointF(100, 100)).toPoint())
+    QTest.mouseMove(v, v.to_screen(QPointF(500, 500)).toPoint())
+    where = QPointF(30, 30)
+    v.mouseMoveEvent(QMouseEvent(QMouseEvent.Type.MouseMove, where, where, Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+    assert v._grab is None and v.region == before
+    QTest.mouseRelease(v, LEFT)
+
+
+def test_new_photo_resets_the_corner_unit(win, tmp_path):
+    a, b = photo(tmp_path, name="a.png"), photo(tmp_path, name="b.png")
+    opened(win, a)
+    win.panel.corner_on.setChecked(True)
+    win.panel.unit.setCurrentIndex(1)
+    win.dirty = False
+    win.open(str(b))
+    wait(lambda: win.photo["路径"] == b)
+    assert win.panel.unit.currentIndex() == 0
+
+
+def test_long_names_do_not_widen_the_panel(win, tmp_path):
+    opened(win, photo(tmp_path, name="leather_nappa_brown_seat_back_v03_20261230_scan1200dpi_checked.png"))
+    win.panel.more.setChecked(True)
+    win.panel._set_flat("D:/x/IMG_20261230_103355_very_long_name_灰卡_第二张.jpg")
+    QApplication.processEvents()
+    page = win.panel.scroll.widget()
+    assert page.minimumSizeHint().width() <= win.panel.scroll.viewport().width()
+
+
+def test_canvas_is_not_cut_on_a_200_percent_screen(win, tmp_path):
+    opened(win, photo(tmp_path))
+    win.resize(908, 412)
+    QApplication.processEvents()
+    for v in (win.photo_view, win.tile_view):
+        assert v.mapTo(win, QPoint(0, v.height())).y() <= win.statusBar().y() + 1
+
+
+def test_gray_card_on_the_network_is_asked_about(win, tmp_path, said):
+    opened(win, photo(tmp_path))
+    processed(win)
+    done = win._bundle()
+    s = win.panel.settings() | {"灰卡照片": "\\\\10.0.0.9\\share\\gray.png"}
+    project.save(tmp_path / "n.seamless", win.photo["路径"], s, win.photo["SHA256"], done)
+    win.dirty = False
+    said.press = "不读取"
+    win.open(str(tmp_path / "n.seamless"))
+    wait(lambda: not win.opening)
+    assert "网络位置" in said.text[-1] and not win.job and win.panel.settings() == s
+
+
+def test_tiny_photo_is_refused_when_opened(win, tmp_path, said):
+    for w, h in ((150, 150), (900, 180), (40, 8)):
+        said.text.clear()
+        win.open(str(photo(tmp_path, w, h, f"{w}.png")))
+        wait(lambda: said.text)
+        assert "照片太小" in said.text[0] and win.photo is None
+
+
+def test_export_is_all_or_nothing(win, tmp_path, monkeypatch, said):
+    """贴图换不上去（正被别的软件打开）时，旁边的 JSON 也要保持原样；文件夹写不了时说的是文件夹。"""
+    opened(win, photo(tmp_path))
+    processed(win)
+    out = tmp_path / "门.png"
+    names(monkeypatch, out, out, tmp_path / "没有" / "门.png")
+    win.export()
+    wait(lambda: not win.pool.busy("导出"))
+    side, picture = out.with_suffix(".json").read_bytes(), out.read_bytes()
+    move = type(out).replace
+
+    def locked(self, to):
+        if str(to) == str(out):
+            raise PermissionError(13, "in use", str(self), None, str(to))
+        return move(self, to)
+    monkeypatch.setattr(type(out), "replace", locked)
+    win.export()
+    wait(lambda: not win.pool.busy("导出"))
+    assert "门.png" in said.text[-1] and ".tmp" not in said.text[-1]
+    assert out.with_suffix(".json").read_bytes() == side and out.read_bytes() == picture and not list(tmp_path.glob("*.tmp*"))
+    win.export()
+    wait(lambda: not win.pool.busy("导出"))
+    assert "找不到这个文件夹" in said.text[-1] and "tmp.png" not in said.text[-1]

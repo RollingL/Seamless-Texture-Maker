@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -109,10 +110,16 @@ def explain(e, window=False):
     from tifffile import TiffFileError
     from PIL import UnidentifiedImageError
     kind = type(e).__name__
+    name = getattr(e, "filename2", None) or getattr(e, "filename", None) or ""
+    folder = Path(name).parent if re.search(r"\.tmp(\.\w+)?$", str(name)) else None      # 写到一半的临时文件：问题出在文件夹上
+    if folder and isinstance(e, FileNotFoundError):
+        return f"找不到这个文件夹：{folder}。它可能被移动、改名，或者移动硬盘拔掉了"
+    if folder and isinstance(e, PermissionError):
+        return f"这个文件夹不能写入：{folder}。请换一个位置，例如 D 盘或桌面"
     if isinstance(e, FileNotFoundError):
-        return f"找不到：{e.filename2 or e.filename}。" + ("它可能被移动、改名或删除了" if window else "请检查清单里的文件名")
+        return f"找不到：{name}。" + ("它可能被移动、改名或删除了" if window else "请检查清单里的文件名")
     if isinstance(e, PermissionError):
-        return f"没有权限读写：{e.filename2 or e.filename}。如果它正在别的软件里打开，请先关掉"
+        return f"没有权限读写：{name}。如果它正在别的软件里打开，请先关掉"
     if isinstance(e, MemoryError) or "Insufficient memory" in str(e) or "Unable to allocate" in str(e):
         return "内存不够。请关掉别的软件，或把照片裁小一些再试"
     if isinstance(e, (UnidentifiedImageError, TiffFileError)):

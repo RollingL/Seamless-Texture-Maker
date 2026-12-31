@@ -170,6 +170,7 @@ class Window(QMainWindow):
             b.setEnabled(has)
         for b in self.tile_tools:
             b.setEnabled(done)
+        self.panel.scroll.setEnabled(has and not self.opening)    # 照片打开后设置会回到默认，这之前改了也白改
         self.panel.go.setEnabled(has and not busy)
         self.panel.go.setText("重新处理" if done else "开始处理")
         self.panel.export.setEnabled(done and not busy)
@@ -239,8 +240,8 @@ class Window(QMainWindow):
             self.open_project(f)
 
     def open_photo(self, f, then=None):
-        """读照片。then 是读完以后接着做的事（打开工程时用）。"""
-        if self.busy() or not self._may_leave():
+        """读照片。then 是读完以后接着做的事，只有打开工程时用，那时已经问过要不要保存。"""
+        if self.busy() or not (then or self._may_leave()):
             return
         self.opening = True
         self._enable()
@@ -268,8 +269,9 @@ class Window(QMainWindow):
         self._pick_tool("看图")
         self._show_area()
         notes = [n for n in d["说明"] if "没有颜色配置" not in n and "JPEG" not in n]
-        if d["起伏分"] > 2.2:
-            notes.append("这张照片各处的清晰度、反光或纹理差别较大，效果可能一般。能重拍的话，灯光均匀、整张对焦清楚会好很多")
+        if d["起伏分"] > 2.0:
+            notes.append("这张照片各处的清晰度、反光或纹理差别较大，整块用可能看得出接缝。看得出的话，点“画框”画一个小一点的框再试，"
+                         "边长约为照片短边的四成。虚焦、起皱的照片画小框也没用，最好重拍")
         self.panel.tell_photo(f"{d['路径'].name}\n{w} × {h} 像素，{d['位深']} 位" + (f"，{d['配置']}" if d["配置"] else ""), notes)
         self.tell("照片已打开。虚线框是推荐的区域，直接点“开始处理”就行")
         self._enable()
@@ -277,7 +279,7 @@ class Window(QMainWindow):
             then()
 
     def open_project(self, f):
-        if self.busy():
+        if self.busy() or not self._may_leave():          # 先问要不要保存再读：要打开的可能就是现在这个工程
             return
         try:
             head, files = project.load(f)
@@ -308,10 +310,14 @@ class Window(QMainWindow):
         v.corners, v.ruler = p.corners and [list(c) for c in p.corners], p.ruler
         self._show_area()
         self._enable()
+        flat = head["设置"].get("灰卡照片", "")
         if not same:
+            self.tell("工程已打开，但照片和保存时不一样，请先核对")
             self.alarm("照片和保存时不一样", f"现在用的是这张：\n{self.photo['路径']}\n\n它的内容和保存工程时不同，可能被修改过，或者是同名的另一张。"
                        "设置已经载入，请核对后再点“开始处理”。")
         elif head.get("贴图校验值"):
+            if project.is_network(flat) and not self.ask("灰卡照片在网络位置", f"这个工程用到的灰卡照片记在网络位置：\n{flat}\n\n要去读取吗？", "读取", "不读取"):
+                return self.tell("工程已打开，还没有重新计算。可以在“更多设置”里换一张灰卡照片，再点“开始处理”")
             self.check = head, files
             self.start(ask=False)
             self.tell("工程已打开，正在按保存的设置重新计算")
@@ -338,10 +344,12 @@ class Window(QMainWindow):
         i = p.area.currentIndex()
         w, h = self.photo["大小"]
         found = (self.result or {}).get("推荐区域") if self.result and self.used == p.settings() else None
-        v.region = tuple(p.region) if i == 1 and p.region else (0, 0, w, h) if i == 2 else tuple(found or self.photo["推荐"])
-        v.suggested = i == 0 or (i == 1 and not p.region)                 # 还没画之前，先显示推荐的
-        if p.corner_on.isChecked() and i != 1:
-            v.region = None
+        if not (v._grab and v.tool == "区域"):                            # 正拖着框时不能换掉它
+            v.region = tuple(p.region) if i == 1 and p.region else (0, 0, w, h) if i == 2 else tuple(found or self.photo["推荐"])
+            v.suggested = i == 0 or (i == 1 and not p.region)             # 还没画之前，先显示推荐的
+            if p.corner_on.isChecked() and i != 1:
+                v.region = None
+        v.use_corners, v.use_ruler = p.corner_on.isChecked(), p.scale.isEnabled() and p.scale.currentIndex() == 2
         v.polygon = self.result["选区轮廓"] if found or (self.result and self.used == p.settings()) else None
         v.update()
 
@@ -388,6 +396,7 @@ class Window(QMainWindow):
         self.panel.set_running(True)
         self.tell("正在处理。界面可以照常使用，随时可以取消")
         self._enable()
+        self.tile_view.setFocus()                                   # 焦点留在数字框里的话，接着按 1 看原始大小会改掉尺寸
 
     def stop(self):
         if self.job:
@@ -412,7 +421,7 @@ class Window(QMainWindow):
         self.check = None
         self._over()
         self.tell("没有做成")
-        self.alarm("没有做成", said.replace("可用区域", "你画的框"), more)
+        self.alarm("没有做成", said.replace("可用区域", "你画的框") if self.sending.get("可用区域") else said, more)
 
     def _computed(self, folder):
         def failed(said):
@@ -421,6 +430,9 @@ class Window(QMainWindow):
         self.pool.start("结果", tasks.open_result, (folder,), self._result_ready, failed)
 
     def _result_ready(self, r):
+        if self.job.stopping:
+            shutil.rmtree(r["文件夹"], ignore_errors=True)
+            return self._stopped()
         self._drop_result(keep_view=True)
         self.result, self.used = r, self.sending
         mm = r["记录"]["毫米"]
@@ -521,20 +533,22 @@ class Window(QMainWindow):
                 return self.start()
             if b.clickedButton() is not old:
                 return
-        start = Path(self.folder("export")) / f"{self.photo['路径'].stem}_无缝.png"
-        f, kind = QFileDialog.getSaveFileName(self, "导出贴图", str(start), ";;".join(KINDS))
-        if not f:
-            return
-        ext, bits = KINDS.get(kind, (".png", 16))
-        path = Path(f)
-        if path.suffix.lower() not in (".png", ".tif", ".tiff"):
-            path = path.with_name(path.name + ext)
-        if path.resolve() == self.photo["路径"].resolve():
-            return self.alarm("换个名字", "这是原来的照片，不能盖掉。请换个文件名。")
-        side = tasks.foreign_record(path)
-        if side and not self.ask("已经有同名的 JSON", f"贴图旁边要放一个记录尺寸的“{side.name}”，但那里已经有一个，不是这张贴图的记录。\n\n"
-                                 "要盖掉它吗？", "盖掉", "不盖，换个名字"):
-            return
+        path = Path(self.folder("export")) / f"{self.photo['路径'].stem}_无缝.png"
+        while True:
+            f, kind = QFileDialog.getSaveFileName(self, "导出贴图", str(path), ";;".join(KINDS))
+            if not f:
+                return
+            ext, bits = KINDS.get(kind, (".png", 16))
+            path = Path(f)
+            if path.suffix.lower() not in (".png", ".tif", ".tiff"):
+                path = path.with_name(path.name + ext)
+            if path.resolve() == self.photo["路径"].resolve():
+                self.alarm("换个名字", "这是原来的照片，不能盖掉。请换个文件名。")
+                continue
+            side = tasks.foreign_record(path)
+            if not side or self.ask("已经有同名的 JSON", f"贴图旁边要放一个记录尺寸的“{side.name}”，但那里已经有一个，不是这张贴图的记录。\n\n"
+                                    "要盖掉它吗？", "盖掉", "不盖，换个名字"):
+                break
         self.memory.setValue("export", str(path.parent))
         self.pool.start("导出", tasks.export, (self.result["文件夹"], path, bits), self._exported, self._export_failed)
         self.tell("正在导出 …")
@@ -589,6 +603,6 @@ class Window(QMainWindow):
             self.job.blockSignals(True)
             self.job.cancel()
             self.job.process.waitForFinished(3000)
-        self.pool.finish()
+        self.pool.finish(forget=True)
         self.room.close()
         e.accept()

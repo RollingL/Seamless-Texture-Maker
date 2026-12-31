@@ -515,6 +515,15 @@ def _hole_mask(mean):
     return m, float(m.mean()), np.sign(amp), abs(float(amp))
 
 
+def _holes_per_cell(mean):
+    """花纹重复一次里有几个孔。大小孔交替、孔成对排列时不止一个，那时“最近的孔距”不等于重复一次的距离。"""
+    n = mean.shape[0]
+    m = np.tile(_hole_mask(mean)[0].astype(np.uint8), (3, 3))
+    _, _, stat, centre = cv2.connectedComponentsWithStats(m, connectivity=8)
+    inside = ((centre[1:] >= n) & (centre[1:] < 2 * n)).all(axis=1)
+    return int((inside & (stat[1:, 4] > 0.1 * stat[1:, 4].max(initial=1))).sum())
+
+
 def _connected(m):
     """这块结构和相邻格子里的连成一片吗？是就说明它是缝线，不是孔。"""
     n = m.shape[0]
@@ -584,8 +593,7 @@ def _light_plane(rgb, opt, strength, timer):
         if strength is None:
             strength = float(np.clip(1 - CALM / max(float(log_light.std()), 1e-6), 0, 1))
             strength = 0.0 if strength < 0.1 else round(strength, 2)
-            tint = strength if tint is None else tint
-        tint = tint or 0.0
+        tint = min(strength, 1.0) if tint is None else tint
         if strength > 0:
             gain = lighting.gain_map(log_light, log_light.shape, strength, opt.light_limits)
             up = cv2.resize(gain, plane.image.shape[1::-1], interpolation=cv2.INTER_CUBIC)
@@ -642,6 +650,7 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
     timer = timer or Timer()
     if opt.route not in ROUTES:
         raise ValueError(f"路线只能是 {'、'.join(sorted(ROUTES))}")
+    region.check_size(photo)
     info, warnings = {}, []
     even = flat is None and not opt.scanned                       # 普通照片：光线不均匀，默认匀光、校正偏色
     wish = opt.light if opt.light is not None else 1.0 if even else None
@@ -661,6 +670,7 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
         warnings.append(f"填的可用区域超出了照片（照片是 {photo.shape[1]}×{photo.shape[0]} 像素），已裁到照片以内，请核对坐标")
 
     route, plan = opt.route, None
+    kept = len(warnings)
     if route != "随机":
         plan, why = _try_lattice(plane, opt, info, warnings, timer)
         if free and opt.usable and (plan is None or min(plan["exact"]) < 7 * plan["longest"]):
@@ -670,6 +680,7 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
             if period:
                 area, spread = region.recommend(rgb, (9 * period, 9 * period))
                 old = plan, plane, gain, scale, dose, opt, dict(info), list(warnings)
+                del warnings[kept:]                           # 第一块区域的提醒不算数了；退回去时 old 里另有一份
                 opt = _use_area(replace(opt, usable=None), area, spread, rgb, info)
                 plane, gain, scale, dose = _light_plane(rgb, opt, wish, timer)
                 plan, why = _try_lattice(plane, opt, info, warnings, timer)
@@ -774,6 +785,9 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
             clear = frac < 0.4 and amp > 0.8
             lines = clear and _connected(_hole_mask(mean)[0])
             compact = clear and not lines and frac < 0.3
+            if opt.period_mm and compact and _holes_per_cell(mean) > 1:
+                warnings.append("花纹重复一次里可能有不止一个孔（大小孔交替，或孔成对排列），毫米尺寸可能不对。这种图案，孔距要填"
+                                "花纹重复一次的最短距离（大孔量到最近的大孔，成对的孔量到下一对的同一个孔），也可以改用量长度")
             if route == "自动":
                 route = "混合" if (compact or lines) and explained < 0.45 else "规则"
             if route == "混合":
