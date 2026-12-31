@@ -192,10 +192,11 @@ def _features(view, sharp=None):
             0.06 * skew.astype(np.float32), 0.10 * (xx - yy) / total, 0.20 * xy / total, *more]
 
 
-def _choose_place(view, valid, sizes, bands, stride, sharp=None):
+def _choose_place(view, valid, sizes, bands, stride, sharp=None, risk=None):
     """在缩小图上逐个尝试大小和位置，挑重叠带两侧最接近的。
 
     sizes 里是 (宽, 高, 面积得分)，单位为缩小图像素。返回 (分数, 宽, 高, x, y, 横带, 纵带)。
+    risk(宽, 高, 横带, 纵带, Y, X) 给出每个位置看得出接缝的风险。
     """
     H, W = valid.shape
     bad = cv2.integral((~valid).astype(np.uint8), sdepth=cv2.CV_64F)
@@ -235,8 +236,9 @@ def _choose_place(view, valid, sizes, bands, stride, sharp=None):
         for I, I2 in sums:
             m = box(I, Y, X, h + bh, w + bw) / n
             e = e + np.sqrt(np.maximum(box(I2, Y, X, h + bh, w + bw) / n - m * m, 0))
-        i = int(np.argmin(e))
-        found.append((float(e[i]), bonus, w, h, int(X[i]), int(Y[i]), bw, bh))
+        more = np.zeros(len(e)) if risk is None else risk(w, h, bw, bh, Y, X)
+        i = int(np.argmin(e / max(float(np.median(e)), 1e-9) + more))
+        found.append((float(e[i]), bonus - float(more[i]), w, h, int(X[i]), int(Y[i]), bw, bh))
     if not found:
         return None
     norm = float(np.median([f[0] for f in found])) + 1e-9
@@ -406,6 +408,8 @@ def _random_plan(plane, opt, info, timer, least=0.40):
         turn = (angle + 45) % 90 - 45                  # 离横平竖直差多少度
         grain = None
         R = np.eye(2)
+        cell = max(12, round(min(h, w) / region.CELLS))
+        match = region.Match(plane.image, cell)
         # 光照增益到了上下限的地方（几乎全黑或反光）校正不过来，尽量不选
         ok = cv2.resize(plane.usable.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
         inside = np.ones((H, W), bool)
@@ -419,6 +423,8 @@ def _random_plan(plane, opt, info, timer, least=0.40):
                 M = np.c_[R, mid - R @ mid]
                 view = cv2.warpAffine(view, M, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                                       borderMode=cv2.BORDER_REFLECT)
+                full = np.array([(w - 1) / 2, (h - 1) / 2])
+                match.warp(np.c_[R, full - R @ full])
                 sharp = cv2.warpAffine(sharp, M, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                                        borderMode=cv2.BORDER_REFLECT)
                 inside = cv2.warpAffine(np.ones((H, W), np.float32), M, (W, H),
@@ -437,8 +443,17 @@ def _random_plan(plane, opt, info, timer, least=0.40):
                 sizes.append((int(tw / k), int(th / k), 0.8 * fw * fh))
                 bands.append((max(2, int(bw / k)), max(2, int(bh / k))))
         stride = max(1, min(H, W) // 100)
-        best = _choose_place(view, ok, sizes, bands, stride, sharp) \
-            or _choose_place(view, inside, sizes, bands, stride, sharp)
+
+        def risk(tw, th, bw, bh, Y, X):
+            def cells(v):
+                return max(1, round(v * k / cell))
+            gh, gw = match.maps.shape[:2]
+            bw, bh = cells(bw), cells(bh)
+            tw, th = min(cells(tw), gw - bw), min(cells(th), gh - bh)
+            return region.risk(match.gap(tw, th, bw, bh, np.minimum((Y * k / cell).round().astype(int), gh - th - bh),
+                                         np.minimum((X * k / cell).round().astype(int), gw - tw - bw)))
+        best = _choose_place(view, ok, sizes, bands, stride, sharp, risk) \
+            or _choose_place(view, inside, sizes, bands, stride, sharp, risk)
         size = (min(opt.max_side, int(best[1] * k)), min(opt.max_side, int(best[2] * k)))
         band = (int(best[5] * k), int(best[6] * k))
         ox = min(best[3] * k, w - size[0] - band[0] - 1)
@@ -802,6 +817,12 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
     with timer.step("接缝"):
         tile, guard_t, s = seam.make_tile(ext, (w, h), (bw, bh), guard, plan.get("grain"))
         recipe |= {"左右接缝": s["seam_x"], "上下接缝": s["seam_y"]}
+        if plan["cells"] is None and not plan["grain"] and max(dose) > 0:
+            rest = lighting.settle(tile, *(min(v, 1.0) for v in dose))
+            if rest is not None:
+                tile = lighting.apply_wrapped(tile, rest)
+                recipe["收尾增益"] = rest
+                info["收尾匀光"] = {"增益最小": round(float(rest.min()), 3), "增益最大": round(float(rest.max()), 3)}
     with timer.step("检查"):
         line = seam.seam_lines(s["source"])
         info["接缝交叉位置"] = seam.crossing(s["source"], (bw, bh))

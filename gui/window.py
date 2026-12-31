@@ -269,9 +269,14 @@ class Window(QMainWindow):
         self._pick_tool("看图")
         self._show_area()
         notes = [n for n in d["说明"] if "没有颜色配置" not in n and "JPEG" not in n]
-        if d["起伏分"] > 2.0:
-            notes.append("这张照片各处的清晰度、反光或纹理差别较大，整块用可能看得出接缝。看得出的话，点“画框”，"
-                         "在平整清楚的地方画一个小一点的框，边长约为照片短边的四成。一处不行就换一处")
+        x0, y0, x1, y1 = d["推荐"]
+        share = (x1 - x0) * (y1 - y0) / (w * h)
+        if d["起伏分"] > 1.0:
+            notes.append("这张照片各处的清晰度、反光或纹理差别较大，已经挑了最合适的一块，仍可能看得出接缝。看得出的话，"
+                         "点“画框”换一处平整清楚的地方，或者重拍：正对着拍，光线均匀，对焦清楚")
+        elif share < 0.25:
+            notes.append(f"照片里质感一致的地方不大，只取了约 {max(1, round(share * 100))}%，这样接缝不显眼，但平铺后重复得密一些。"
+                         "想要更大的一块，请重拍：正对着拍，光线均匀，对焦清楚")
         self.panel.tell_photo(f"{d['路径'].name}\n{w} × {h} 像素，{d['位深']} 位" + (f"，{d['配置']}" if d["配置"] else ""), notes)
         self.tell("照片已打开。虚线框是推荐的区域，直接点“开始处理”就行")
         self._enable()

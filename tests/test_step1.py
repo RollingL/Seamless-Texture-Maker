@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
-from seamless import imageio, job, project, region, worker
+from seamless import imageio, job, lighting, project, region, worker
 from seamless.color import srgb_to_linear
 from seamless.pipeline import Options, process
 
@@ -29,8 +29,25 @@ def test_region_avoids_glare_blur_and_seams():
     v[880:900] = 0.05                                                   # 一道车缝
     (x0, y0, x1, y1), _ = region.recommend(rgb(v))
     assert x0 >= 380 and (y1 <= 900 or y0 >= 880)
-    assert x1 <= 1250 or y0 >= 450
+    assert x1 <= 1500 - 160 or y0 >= 150 + 160                          # 反光的外圈很淡，匀光能校正，中心要避开
     assert (x1 - x0) * (y1 - y0) > 0.15 * 1200 * 1600
+
+
+def test_region_leaves_out_a_soft_patch_in_the_middle():
+    """框的四边都像，中间夹着一块虚焦也不行：平铺后那一块会反复出现。"""
+    v = grain(1200, 1600)
+    v[450:750, 650:950] = cv2.GaussianBlur(v, (0, 0), 9)[450:750, 650:950]
+    (x0, y0, x1, y1), _ = region.recommend(rgb(v))
+    inside = max(0, min(x1, 950) - max(x0, 650)) * max(0, min(y1, 750) - max(y0, 450))
+    assert inside < 0.1 * 300 * 300 and (x1 - x0) * (y1 - y0) > 0.2 * 1200 * 1600
+
+
+def test_region_prefers_matching_sides_over_size():
+    """颗粒从左到右越来越粗：整张做接缝两侧粗细不同，要缩小到两侧差不多的一块。均匀的照片不缩。"""
+    fine, coarse = grain(1200, 1600, 1, 2.0), grain(1200, 1600, 1, 7.0)
+    k = np.linspace(0, 1, 1600)[None]
+    (x0, y0, x1, y1), score = region.recommend(rgb(fine * (1 - k) + coarse * k))
+    assert x1 - x0 < 0.6 * 1600 and y1 - y0 > 0.6 * 1200
 
 
 def test_even_photo_keeps_nearly_everything():
@@ -261,3 +278,32 @@ def test_zero_strength_is_written_down(shot, tmp_path):
     job.run(next(shot.glob("*.png")), tmp_path / "o", {"路线": "随机", "光照强度": "0", "偏色校正": "0"})
     used = json.loads(next((tmp_path / "o").glob("*_无缝.json")).read_text("utf-8"))["处理参数"]
     assert used["light"] == 0 and used["tint"] == 0
+
+
+def _wavy(h, w):
+    """首尾相接的缓慢明暗，最亮和最暗差一成多。"""
+    y, x = np.mgrid[0:h, 0:w]
+    return 1 + 0.12 * np.sin(2 * np.pi * x / w) * np.cos(2 * np.pi * y / h)
+
+
+def test_leftover_patches_are_evened_without_a_new_seam():
+    """细纹材质的成品上残留的缓慢明暗会连成格子，要压平；压平以后边界仍然接得上，细纹不变。"""
+    even = rgb(grain(700, 900))
+    tile = (even * _wavy(700, 900)[..., None]).astype(np.float32)
+    gain = lighting.settle(tile)
+    out = lighting.apply_wrapped(tile, gain)
+
+    def slow(v):
+        return cv2.GaussianBlur(np.tile(v.mean(axis=2), (3, 3)), (0, 0), 60)[700:1400, 900:1800].std() / v.mean()
+    assert slow(out) < 0.25 * slow(tile)
+    change = out / tile
+    assert np.abs(change[:, 0] - change[:, -1]).max() < 0.01 and np.abs(change[0] - change[-1]).max() < 0.01
+    ratio = out / even
+    assert ratio.std() / ratio.mean() < 0.03
+
+
+def test_big_patterns_are_not_evened_away():
+    """大理石这类大块深浅就是花纹的材质保持原样。"""
+    a = cv2.GaussianBlur(np.random.default_rng(3).standard_normal((700, 900)).astype(np.float32), (0, 0), 45)
+    assert lighting.settle(rgb(0.5 + 0.12 * a / a.std() + 0.1 * (grain(700, 900) - 0.5))) is None
+    assert lighting.settle(rgb(grain(700, 900)), 0.0, 0.0) is None

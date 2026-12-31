@@ -1,7 +1,9 @@
-"""推荐可用区域：在整张照片里找一块又大又均匀的长方形。
+"""推荐可用区域：在整张照片里找一块做出来看不出接缝的长方形，在这个前提下尽量大。
 
-接缝两侧质感不同，多半是因为照片一边清楚一边模糊、一边粗纹一边细纹，或者拍进了缝线、标签和背景。
-这些靠后面的计算补不回来，只能一开始就避开。明暗和偏色能校正，所以只轻轻扣分。
+贴图的左边和右边、上边和下边将来要接在一起。接缝显眼，多半是因为两边的质感不同：一边清楚一边模糊、
+一边粗纹一边细纹、纹路朝向不同。这些靠后面的计算补不回来，只能一开始就挑两边像的地方。
+各项的轻重和 VISIBLE 这条线，是用 76 张盲评打过分的皮革、麂皮、织物贴图定出来的：差别在 0.3 以内的
+20 张里 18 张看不出接缝，超过 0.5 的 24 张全都看得出。
 """
 from __future__ import annotations
 
@@ -12,15 +14,18 @@ from .color import LUMA
 
 CELLS = 56                 # 短边大约分成这么多格
 LEAST = 0.30               # 推荐区域的边长不小于照片的这个比例
+FEW = 500                  # 也尽量不小于这么多像素，太小了一眼就看出重复
 SMALLEST = 200             # 照片和区域的边长至少要这么多像素
 BANDS = (1.0, 2.5, 6.0, 14.0)
-SHARE = {"细节": (0.40, 0.30, 0.15, 0.15)}       # 最细的两档反映清晰度，拼在一起最显眼
-# 每项在区域里起伏这么多，算 1 分
-UNIT = {"细节": 0.12, "走向": 0.15, "明暗": 0.40, "颜色": 0.05}
-EDGE = 0.25                # 对边质感不同的扣分：左边和右边、上边和下边将来要接在一起
-AREA = 1.0                 # 面积每缩小到 1/e，扣这么多分
+DETAIL = (0.71, 0.71, 0.35, 0.35)                # 从细到粗四档纹理强弱的分量：最细的两档反映清晰度，最显眼
+TURN, TONE = 0.35, 0.30    # 纹路走向、明暗的分量
+INSIDE = 0.5               # 区域内部起伏的分量
+SIGHT = 64                 # 人眼在原始大小下比较的是多大一片（像素）
+BAND = 0.17                # 重叠带占区域边长的比例
+VISIBLE, WIDTH = 0.38, 0.072      # 差别是 VISIBLE 时，看得出和看不出接缝各占一半；差一个 WIDTH 就明显偏向一边
+AREA = 0.25                # 面积越大重复越疏：面积每缩小到 1/e，要多换来这么多（对数）把握才值得
 LINE = 13                  # 连续这么多格都偏离周围，就当作缝线
-ODD = 3.0                  # 不该出现的小格（缝线、标签、破损）每占 1%，扣这么多分
+ODD = 0.10                 # 不该出现的小格（缝线、标签、破损）每占 1%，等于差别多了这么多
 
 
 def _shrink(v, size):
@@ -79,47 +84,104 @@ def check_size(rgb):
         raise ValueError(f"照片太小（{W}×{H}），宽和高都至少要 {SMALLEST} 像素")
 
 
-def recommend(rgb, need=(0, 0)):
-    """返回 ((x0, y0, x1, y1), 起伏分)，原图像素。整张都均匀时就是整张照片。
+def _box(I, y, x, h, w):
+    return I[y + h, x + w] - I[y, x + w] - I[y + h, x] + I[y, x]
 
-    need 是至少要有的宽和高：规则花纹要留够重复次数。起伏分越小越均匀，2 以上说明照片哪里都不太均匀。
+
+class Match:
+    """接缝两侧的质感差别。先把照片按小格量好，之后任意大小和位置的长方形都能很快算出来。"""
+
+    def __init__(self, rgb, cell):
+        H, W = rgb.shape[:2]
+        self.cell, size = cell, (W // cell, H // cell)
+        soft = max(SIGHT / cell, 0.6)
+
+        def low(v):
+            return cv2.GaussianBlur(v, (0, 0), soft, borderType=cv2.BORDER_REPLICATE)
+        base = np.sqrt(np.maximum(rgb[:size[1] * cell, :size[0] * cell] @ LUMA, 0)).astype(np.float32)
+        mean = np.maximum(_shrink(base, size), 0.02)
+        maps = [TONE * low(2 * np.log(mean))]
+        for part in DETAIL:                                   # 每档比上一档粗一倍
+            blur = cv2.GaussianBlur(base, (0, 0), 1.4)
+            band = base - blur
+            maps.append(part * low(0.5 * np.log(_shrink(band * band, size) / mean ** 2 + 1e-7)))
+            gx, gy = cv2.Sobel(blur, cv2.CV_32F, 1, 0), cv2.Sobel(blur, cv2.CV_32F, 0, 1)
+            xx, yy, xy = (low(_shrink(v, size)) for v in (gx * gx, gy * gy, gx * gy))
+            maps += [TURN * (xx - yy) / (xx + yy + 1e-9), TURN * 2 * xy / (xx + yy + 1e-9)]
+            base = blur[::2, ::2]
+        self.maps = np.stack(maps, -1)
+        self._cache = {}
+
+    def _spread(self, h, w, Y, X):
+        """长方形内部的起伏：各项标准差合在一起。中间夹着一块虚焦或反光，对边再像也不行。"""
+        if "内部" not in self._cache:
+            m = self.maps - self.maps.mean(axis=(0, 1))
+            self._cache["内部"] = ([cv2.integral(m[..., k], sdepth=cv2.CV_64F) for k in range(m.shape[2])],
+                                 cv2.integral(np.square(m).sum(axis=2), sdepth=cv2.CV_64F))
+        one, two = self._cache["内部"]
+        n = h * w
+        return np.sqrt(np.maximum(_box(two, Y, X, h, w) / n - sum((_box(I, Y, X, h, w) / n) ** 2 for I in one), 0))
+
+    def warp(self, M):
+        """跟着画面一起转正。M 是缩小前的坐标下的 2×3 矩阵（输出到输入）。"""
+        c = self.cell
+        M = np.c_[M[:, :2], (M[:, 2] + M[:, :2] @ np.full(2, (c - 1) / 2) - (c - 1) / 2) / c]
+        h, w = self.maps.shape[:2]
+        self.maps = np.dstack([cv2.warpAffine(self.maps[..., k:k + 4], M, (w, h), borderMode=cv2.BORDER_REPLICATE,
+                                              flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+                               for k in range(0, self.maps.shape[2], 4)])
+        self._cache = {}
+
+    def _pair(self, axis, step, band):
+        """相隔 step 的两条重叠带，沿接缝每一小段的差别（四次方的累加表，差得最多的几段说了算）。"""
+        if (axis, step, band) not in self._cache:
+            m = self.maps if axis == 1 else np.swapaxes(self.maps, 0, 1)
+            S = np.cumsum(np.pad(m, ((0, 0), (1, 0), (0, 0))), axis=1, dtype=np.float64)
+            m = ((S[:, band:] - S[:, :-band]) / band).astype(np.float32)
+            d = np.square(m[:, step:] - m[:, :m.shape[1] - step]).sum(axis=2) ** 2
+            self._cache[axis, step, band] = np.cumsum(np.pad(d, ((1, 0), (0, 0))), axis=0, dtype=np.float64)
+        return self._cache[axis, step, band]
+
+    def gap(self, w, h, bw, bh, Y, X):
+        """贴图宽 w 高 h、重叠带 bw 和 bh（都以格为单位）放在 (X, Y) 时，两条接缝的差别，加上内部的起伏。"""
+        a, b = self._pair(1, w, bw), self._pair(0, h, bh)
+        left = np.maximum(a[Y + h, X] - a[Y, X], 0) / h
+        top = np.maximum(b[X + w, Y] - b[X, Y], 0) / w
+        return (left ** 0.25 + top ** 0.25) / 2 + INSIDE * self._spread(h + bh, w + bw, Y, X)
+
+
+def risk(gap):
+    """看得出接缝的风险：差别小的时候接近 0，过了 VISIBLE 以后越来越大。"""
+    return np.logaddexp(0, (gap - VISIBLE) / WIDTH)
+
+
+def recommend(rgb, need=(0, 0)):
+    """返回 ((x0, y0, x1, y1), 起伏分)，原图像素。整张都合适时就是整张照片。
+
+    need 是至少要有的宽和高：规则花纹要留够重复次数。起伏分是接缝两侧的差别除以 VISIBLE：
+    不到 1 多半看不出接缝，超过 1 说明照片里哪里都不够均匀。
     """
     check_size(rgb)
     H, W = rgb.shape[:2]
     c, maps = measure(rgb)
     nh, nw = maps["明暗"][0].shape
-    blur = max(1.0, min(nh, nw) / 22)
-    layers = []
-    for name, fs in maps.items():
-        for f, part in zip(fs, SHARE.get(name, [1 / len(fs)] * len(fs))):
-            f = cv2.GaussianBlur(cv2.medianBlur(f.astype(np.float32), 3), (0, 0), blur, borderType=cv2.BORDER_REPLICATE)
-            layers.append((cv2.integral(f, sdepth=cv2.CV_64F), cv2.integral(f * f, sdepth=cv2.CV_64F),
-                           part / UNIT[name] ** 2))
     odd = cv2.integral(_odd(maps).astype(np.uint8), sdepth=cv2.CV_64F)
-
-    def box(I, y, x, h, w):
-        return I[y + h, x + w] - I[y, x + w] - I[y + h, x] + I[y, x]
+    match = Match(rgb, c)
     best = None
-    for fh in np.linspace(1, LEAST, 15):
-        for fw in np.linspace(1, LEAST, 15):
+    for fh in np.linspace(1, LEAST, 22):
+        for fw in np.linspace(1, LEAST, 22):
             h, w = max(4, round(nh * fh)), max(4, round(nw * fw))
-            if not 0.33 <= h / w <= 3 and (fh < 1 and fw < 1) or w * c < min(need[0], (nw - 1) * c) \
-                    or h * c < min(need[1], (nh - 1) * c) or w < nw and w * c < SMALLEST or h < nh and h * c < SMALLEST:
+            if not 0.33 <= h / w <= 3 and (fh < 1 and fw < 1) or w * c < min(max(need[0], FEW), (nw - 1) * c) \
+                    or h * c < min(max(need[1], FEW), (nh - 1) * c) or w < nw and w * c < SMALLEST or h < nh and h * c < SMALLEST:
                 continue
             Y, X = np.meshgrid(np.arange(nh - h + 1), np.arange(nw - w + 1), indexing="ij")
             n = h * w
-            spread = 0
-            a, b = max(1, w // 5), max(1, h // 5)
-            for I, I2, k in layers:
-                m = box(I, Y, X, h, w) / n
-                spread = spread + k * np.maximum(box(I2, Y, X, h, w) / n - m * m, 0)
-                side = (box(I, Y, X, h, a) - box(I, Y, X + w - a, h, a)) / (h * a)
-                ends = (box(I, Y, X, b, w) - box(I, Y + h - b, X, b, w)) / (b * w)
-                spread = spread + EDGE * k * (side * side + ends * ends)
-            cost = np.sqrt(spread) + ODD * 100 * box(odd, Y, X, h, w) / n - AREA * np.log(n / (nh * nw))
+            bw, bh = max(1, round(BAND * w)), max(1, round(BAND * h))
+            gap = match.gap(w - bw, h - bh, bw, bh, Y, X)
+            cost = risk(gap + ODD * 100 * _box(odd, Y, X, h, w) / n) - AREA * np.log(n / (nh * nw))
             i = np.unravel_index(np.argmin(cost), cost.shape)
             if best is None or cost[i] < best[0]:
-                best = (float(cost[i]), float(np.sqrt(spread[i])), int(X[i]), int(Y[i]), w, h)
-    _, spread, x, y, w, h = best
+                best = (float(cost[i]), float(gap[i]), int(X[i]), int(Y[i]), w, h)
+    _, gap, x, y, w, h = best
     return (0 if x == 0 else x * c, 0 if y == 0 else y * c,
-            W if x + w >= nw else (x + w) * c, H if y + h >= nh else (y + h) * c), round(spread, 2)
+            W if x + w >= nw else (x + w) * c, H if y + h >= nh else (y + h) * c), round(gap / VISIBLE, 2)
