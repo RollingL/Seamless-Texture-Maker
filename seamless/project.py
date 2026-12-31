@@ -53,8 +53,8 @@ def bundle(record, arrays, sha, small):
     return record, sha, {"数据.npz": buf.getvalue(), "缩略图.png": png.tobytes()}
 
 
-def save(path, photo_path, settings, photo_sha, done=None):
-    """写工程文件。done 是 bundle 的结果，没有就只存设置。先写到旁边的临时文件，成功后再替换，中途出错不会弄坏旧工程。"""
+def save(path, photo_path, settings, photo_sha, done=None, draft=None):
+    """写工程文件。done 是 bundle 的结果，没有就只存设置。draft 是界面上填了一半的内容。先写到旁边的临时文件，成功后再替换，中途出错不会弄坏旧工程。"""
     path, photo_path = Path(path), Path(photo_path).resolve()
     record, sha, files = done or (None, "", {})
     try:
@@ -64,7 +64,7 @@ def save(path, photo_path, settings, photo_sha, done=None):
     head = {"格式版本": FORMAT, "软件版本": __version__, "计算库": {"numpy": np.__version__, "opencv": cv2.__version__},
             "保存时间": datetime.now().isoformat(timespec="seconds"),
             "照片": {"位置": str(photo_path), "相对工程文件的位置": near, "SHA256": photo_sha},
-            "设置": settings, "结果": record, "贴图校验值": sha}
+            "设置": settings, "界面": draft, "结果": record, "贴图校验值": sha}
     part = path.with_name(path.name + ".tmp")
     try:
         with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as z:
@@ -81,8 +81,9 @@ def load(path):
     from .job import options_from_row
     path = Path(path)
     broken = f"“{path.name}”不是有效的工程文件，或者已经损坏"
+    data = io.BytesIO(path.read_bytes())                     # 打不开、没权限的错误照原样报
     try:
-        with zipfile.ZipFile(path) as z:
+        with zipfile.ZipFile(data) as z:
             sizes = {i.filename: i.file_size for i in z.infolist()}
             if any(sizes.get(n, 0) > most for n, most in LIMIT.items()):
                 raise ValueError(broken)
@@ -94,7 +95,7 @@ def load(path):
         if head.get("格式版本", 0) <= FORMAT:
             options_from_row(settings, path.parent)
     except (zipfile.BadZipFile, zlib.error, struct.error, KeyError, ValueError, TypeError, AttributeError, EOFError,
-            RuntimeError, NotImplementedError) as e:
+            OSError, RuntimeError, NotImplementedError) as e:
         raise ValueError(broken) from e
     if head.get("格式版本", 0) > FORMAT:
         raise ValueError("这个工程是用更新的版本保存的，请先更新软件")

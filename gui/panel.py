@@ -1,6 +1,8 @@
 """右侧的设置面板。所有设置都换成和“样张清单.csv”同名的一组文字，命令行和界面走同一套检查。"""
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
                                QLabel, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider, QVBoxLayout, QWidget)
@@ -22,16 +24,31 @@ def label(text, name=None, wrap=True):
     return w
 
 
+class Number(QDoubleSpinBox):
+    """数字框。提示文字其实占着框里的位置，所以点进来时先全选，直接打字就会替换掉它。"""
+
+    def focusInEvent(self, e):
+        super().focusInEvent(e)
+        QTimer.singleShot(0, self.selectAll)
+
+    def keyPressEvent(self, e):
+        if e.text() and self.text() == self.specialValueText():
+            self.selectAll()
+        super().keyPressEvent(e)
+
+    def wheelEvent(self, e):                           # 滚动面板时不误改数字
+        e.ignore()
+
+
 def spin(high, unit, hint, decimals=2):
     """数字框。开始时是空的，显示 hint：尺寸填错比没填更糟，所以不给默认值。"""
-    w = QDoubleSpinBox()
+    w = Number()
     w.setRange(0, high)
     w.setDecimals(decimals)
     w.setSpecialValueText(hint)
     w.setSuffix(f" {unit}" if unit else "")
     w.setKeyboardTracking(False)
     w.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
-    w.wheelEvent = lambda e: e.ignore()               # 滚动面板时不误改数字
     return w
 
 
@@ -128,6 +145,9 @@ class Panel(QWidget):
         self._section("照片")
         self.about = label("还没有打开照片", "dim")
         self.box.addWidget(self.about)
+        self.notes = label("", "warn")
+        self.notes.hide()
+        self.box.addWidget(self.notes)
         self.scan = QButtonGroup(self)
         row = QHBoxLayout()
         for i, (t, tip) in enumerate((("相机、手机拍的", "默认调匀光线、校正偏色"), ("平板扫描的", "光线本来就均匀，天然的深浅尽量原样保留"))):
@@ -283,11 +303,14 @@ class Panel(QWidget):
     def _scan_changed(self, i, on):
         if not on or self._quiet:
             return
+        by_dpi, self._quiet = SCALES.index("扫描分辨率"), True
         if i == 1 and self.scale.currentIndex() == 0 and (self.file_dpi or 0) >= 150:
-            self._quiet = True
             self.dpi.setValue(self.file_dpi)
-            self.scale.setCurrentIndex(SCALES.index("扫描分辨率"))
-            self._quiet = False
+            self.scale.setCurrentIndex(by_dpi)
+        elif i == 0 and self.scale.currentIndex() == by_dpi:   # 相机照片里写的 dpi 没有意义，留着会算出假的毫米数
+            self.dpi.setValue(0)
+            self.scale.setCurrentIndex(0)
+        self._quiet = False
         self._touch()
 
     def _area_changed(self, i):
@@ -331,13 +354,45 @@ class Panel(QWidget):
         area = AREAS[self.area.currentIndex()]
         self.area_say.setText("取四个角围成的范围" if self.corner_on.isChecked() and area != "自己画框" else {
             "自动推荐": "程序挑了一块又大又均匀的，照片上的虚线框就是。规则花纹会再放大到够重复",
-            "自己画框": "在照片上拖出一个框，拖边和角可以调整。避开反光、阴影和虚焦的地方",
+            "自己画框": "只取你画的框和四个角重叠的部分。想用四个角围成的整块，请改成“自动推荐”" if self.corner_on.isChecked()
+            else "在照片上拖出一个框，拖边和角可以调整。避开反光、阴影和虚焦的地方",
             "整张照片": "整张都用。只适合从头到尾都均匀的照片"}[area])
         name = self.flat.replace("\\", "/").rsplit("/", 1)[-1]
         self.flat_pick.setText(f"灰卡：{name}" if name else "选灰卡照片…")
         self.flat_clear.setVisible(bool(name))
 
     # 设置的存取
+    def commit(self):
+        """把还在输入、没按回车的数字也算进来。开始处理、保存、导出之前都要先调用。"""
+        for w in (self.cw, self.ch, self.dpi, self.length, self.pitch):
+            w.interpretText()
+
+    def draft(self):
+        """界面上填了一半的内容（例如四个角摆好了但没填宽高）。只用来在重开工程时放回去，不参与计算。"""
+        return {"取哪一块": self.area.currentIndex(), "画的框": self.region and list(self.region), "四角摆正": self.corner_on.isChecked(),
+                "四个角": self.corners, "宽": self.cw.value(), "高": self.ch.value(), "单位": self.unit.currentIndex(),
+                "尺寸怎么来": self.scale.currentIndex(), "量的线": self.ruler and list(self.ruler), "dpi": self.dpi.value(),
+                "长度": self.length.value(), "孔距": self.pitch.value()}
+
+    def _restore_draft(self, d):
+        points = lambda v, n: v is None or len(v) == n and all(math.isfinite(float(x)) for x in v)
+        try:
+            corners = d["四个角"]
+            if not (points(d["画的框"], 4) and points(d["量的线"], 4) and points(corners and sum(corners, []), 8)):
+                return
+            numbers = [float(d[k]) for k in ("宽", "高", "dpi", "长度", "孔距")]
+            choices = [int(d[k]) for k in ("取哪一块", "单位", "尺寸怎么来")]
+        except (KeyError, TypeError, ValueError):
+            return
+        self.region = d["画的框"] and tuple(d["画的框"])
+        self.corners, self.ruler = corners, d["量的线"] and tuple(d["量的线"])
+        self.corner_on.setChecked(bool(d["四角摆正"]))
+        for w, v in zip((self.cw, self.ch, self.dpi, self.length, self.pitch), numbers):
+            w.setValue(v)
+        for w, v in zip((self.area, self.unit, self.scale), choices):
+            if 0 <= v < w.count():
+                w.setCurrentIndex(v)
+
     def settings(self):
         s = {"采集方式": "扫描" if self.scan.checkedId() else "照片", "路线": self.route.currentData()}
         area = AREAS[self.area.currentIndex()]
@@ -379,8 +434,8 @@ class Panel(QWidget):
                        (kind == "最近的孔距" and not self.pitch.value(), "请填写最近两个孔的中心距离，或者改成“不标定”。")]
         return next((say for bad, say in checks if bad), None)
 
-    def restore(self, s):
-        """把工程里的设置放回各个控件。"""
+    def restore(self, s, draft=None):
+        """把工程里的设置放回各个控件。draft 是填了一半的内容。"""
         self._quiet = True
         try:
             nums = lambda k: [float(v) for v in s[k].split(",")] if s.get(k) else None
@@ -406,6 +461,8 @@ class Panel(QWidget):
                 w.set(float(s[key]) if s.get(key) else None)
             self.flat = s.get("灰卡照片", "")
             self.more.setChecked(bool(s.get("光照范围") or self.flat))
+            if draft:
+                self._restore_draft(draft)
         finally:
             self._quiet = False
         self._sync()
@@ -413,6 +470,12 @@ class Panel(QWidget):
     def reset(self):
         """新照片：回到默认设置。"""
         self.restore({})
+
+    def tell_photo(self, about, notes):
+        """照片的基本情况，和需要注意的地方。"""
+        self.about.setText(about)
+        self.notes.setText("\n".join(notes))
+        self.notes.setVisible(bool(notes))
 
     # 结果
     def show_result(self, record):
@@ -427,7 +490,7 @@ class Panel(QWidget):
             self.warns.takeAt(0).widget().deleteLater()
         for w in record["提醒"]:
             if "JPEG" not in w and "没有颜色配置" not in w:
-                self.warns.addWidget(label(w, "warn"))
+                self.warns.addWidget(label(w.replace("填的可用区域", "画的框"), "warn"))
         self.out.show()
         QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(self.out.y() - 6))
 

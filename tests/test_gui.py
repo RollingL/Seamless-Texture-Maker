@@ -2,22 +2,24 @@
 import hashlib
 import json
 import os
+import shutil
 import time
 
 import cv2
 import numpy as np
 import pytest
+from PIL import Image
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
-from PySide6.QtCore import QPoint, QPointF, QSettings, Qt, QTimer                # noqa: E402
+from PySide6.QtCore import QPoint, QPointF, QSettings, QSysInfo, Qt, QTimer             # noqa: E402
 from PySide6.QtTest import QTest                                       # noqa: E402
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox   # noqa: E402
 
 from gui import tasks, theme                                           # noqa: E402
 from gui.panel import Panel                                            # noqa: E402
 from gui.window import Window                                          # noqa: E402
-from seamless import job                                               # noqa: E402
+from seamless import job, project                                      # noqa: E402
 
 LEFT = Qt.MouseButton.LeftButton
 
@@ -133,7 +135,7 @@ def test_cancel_keeps_photo_and_last_result(win, tmp_path, temp):
     QTest.mouseClick(win.panel.stop, LEFT)
     wait(lambda: win.job is None, 5)
     assert "已取消" in win.say.text() and win.result is first and f.read_bytes() == before
-    assert list(temp.iterdir()) == [first["文件夹"]] and (first["文件夹"] / "贴图.npy").exists()
+    assert [p for p in win.room.path.iterdir() if p.is_dir()] == [first["文件夹"]] and (first["文件夹"] / "贴图.npy").exists()
     assert win.panel.go.isEnabled() and win.panel.go.isVisible()
 
 
@@ -218,7 +220,7 @@ def test_project_round_trip(win, tmp_path, monkeypatch, said):
     f.unlink()                                                       # 照片不见了：问一句，点“算了”就不动
     said.press = "算了"
     win.open(str(win.path))
-    assert "不在原来的位置" in said.text[-1] and win.result
+    assert "照片不在了" in said.text[-1] and win.result
 
 
 def test_unsaved_work_is_asked_about(win, tmp_path, said):
@@ -253,6 +255,152 @@ def test_bad_photo_and_failed_job_are_explained(win, tmp_path, said):
     win.start()
     wait(lambda: win.job is None)
     assert len(said.text) == 2 and win.panel.go.isEnabled()
+
+
+def test_typing_numbers_like_a_person_does(win, tmp_path, app):
+    """点进框里直接打字；没按回车就按 F5，也要用新数字。"""
+    opened(win, photo(tmp_path))
+    win.panel.scale.setCurrentIndex(1)
+    box = win.panel.dpi
+    app.setActiveWindow(win)
+    for at, keys, want in ((10, "1200", 1200), (120, "600", 600)):
+        QTest.mouseClick(box.lineEdit(), LEFT, pos=QPoint(at, 10))
+        QTest.qWait(20)
+        QTest.keyClicks(box, keys)
+        win.start()
+        assert float(win.sending["每毫米像素"]) == pytest.approx(want / 25.4, rel=1e-4)
+        win.stop()
+        wait(lambda: win.job is None)
+        win.panel.length.setFocus()
+        box.clearFocus()
+
+
+def test_result_of_one_photo_never_lands_on_another(win, tmp_path):
+    a, b = photo(tmp_path, 900, 700, "a.png"), photo(tmp_path, 1000, 800, "b.png")
+    opened(win, a)
+    win.open(str(b))
+    assert win.opening and not win.panel.go.isEnabled()
+    win.start()                                                      # b 还没显示出来：这时不能拿 a 去算
+    assert not win.job
+    wait(lambda: not win.opening)
+    assert win.photo["路径"] == b
+    processed(win)
+    assert win.result["记录"]["原图"]["文件"] == "b.png"
+
+
+def test_photo_changed_after_opening_is_refused(win, tmp_path, said):
+    f = photo(tmp_path)
+    opened(win, f)
+    photo(tmp_path, 1000, 800)
+    win.start()
+    wait(lambda: not win.job)
+    assert win.result is None and "又被改过" in said.text[-1]
+
+
+def test_reopened_project_keeps_its_result_until_recomputed(win, tmp_path):
+    f = photo(tmp_path)
+    opened(win, f)
+    processed(win)
+    win._write(tmp_path / "a.seamless")
+    head, files = project.load(tmp_path / "a.seamless")
+    old = win.result
+    win.open(str(tmp_path / "a.seamless"))
+    wait(lambda: win.job)
+    assert win.save()                                                # 还没重新算完就按保存
+    win.stop()
+    wait(lambda: not win.job)
+    assert win.result is not old and win.save()
+    again, same = project.load(tmp_path / "a.seamless")
+    assert same == files and again["贴图校验值"] == head["贴图校验值"] and again["结果"] == head["结果"]
+
+
+def test_half_filled_settings_survive_the_project(win, tmp_path):
+    opened(win, photo(tmp_path))
+    buttons = {b.property("tool"): b for b in win.tools.buttons()}
+    QTest.mouseClick(buttons["四角"], LEFT)
+    drag(win.photo_view, (135, 105), (60, 50))
+    want = win.panel.draft()
+    assert want["四个角"] and "四角" not in win.panel.settings()
+    win._write(tmp_path / "a.seamless")
+    win.panel.reset()
+    win.open(str(tmp_path / "a.seamless"))
+    wait(lambda: not win.opening)
+    assert win.panel.draft() == want and win.photo_view.corners == want["四个角"]
+
+
+def test_second_window_leaves_the_first_alone(win, tmp_path, temp):
+    opened(win, photo(tmp_path))
+    processed(win)
+    os.utime(win.room.path, (1, 1))                                  # 装作已经开了很久
+    dead = temp / "seamless-tmp-dead"                                # 上次崩溃留下的：没有进程占着锁
+    dead.mkdir()
+    (dead / tasks.LOCK).write_text("99999999\nx\n" + QSysInfo.machineHostName() + "\n")
+    other = Window()
+    assert (win.result["文件夹"] / "贴图.npy").exists() and not dead.exists()
+    other.close()
+    assert win._bundle()
+
+
+def test_saving_still_works_when_temp_files_vanish(win, tmp_path):
+    opened(win, photo(tmp_path))
+    processed(win)
+    shutil.rmtree(win.result["文件夹"])
+    assert win._write(tmp_path / "a.seamless") and "只存了设置" in win.say.text()
+    assert project.load(tmp_path / "a.seamless")[0]["设置"] == win.panel.settings()
+
+
+def test_export_asks_before_covering_a_strange_json(win, tmp_path, said, monkeypatch):
+    opened(win, photo(tmp_path))
+    processed(win)
+    (tmp_path / "门.json").write_text('{"别的软件": 1}', encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(tmp_path / "门.png"), ""))
+    said.press = "不盖，换个名字"
+    win.export()
+    assert not win.pool.busy("导出") and "别的软件" in (tmp_path / "门.json").read_text("utf-8") and not (tmp_path / "门.png").exists()
+    win.panel.route.setCurrentIndex(3)                               # 设置改过没重算：也要先问
+    said.press = "取消"
+    win.export()
+    assert "上一次的结果" in said.text[-1] and not (tmp_path / "门.png").exists()
+
+
+def test_small_boxes_and_mid_drag_changes(win, tmp_path):
+    opened(win, photo(tmp_path))
+    v = win.photo_view
+    win._pick_tool("区域")
+    before = v.region
+    drag(v, (300, 300), (420, 420))
+    assert "框太小了" in win.say.text() and v.region == before and "可用区域" not in win.panel.settings()
+    QTest.mousePress(v, LEFT, pos=v.to_screen(QPointF(100, 100)).toPoint())
+    QTest.mouseMove(v, v.to_screen(QPointF(500, 500)).toPoint())
+    win._pick_tool("量长度")                                          # 拖到一半换工具：当作没拖过
+    QTest.mouseRelease(v, LEFT, pos=v.to_screen(QPointF(500, 500)).toPoint())
+    assert v.region == before and v.ruler is None and v._grab is None
+
+
+def test_dpi_from_the_file_is_only_used_for_scans(win, tmp_path):
+    f = photo(tmp_path)
+    Image.open(f).save(tmp_path / "s.tif", dpi=(600, 600))
+    opened(win, tmp_path / "s.tif")
+    win.panel.scan.button(1).setChecked(True)
+    assert float(win.panel.settings()["每毫米像素"]) == pytest.approx(600 / 25.4, rel=1e-4)
+    win.panel.scan.button(0).setChecked(True)
+    assert "每毫米像素" not in win.panel.settings()
+
+
+def test_window_fits_small_screens(win, tmp_path):
+    opened(win, photo(tmp_path))
+    processed(win)
+    win.panel.corner_on.setChecked(True)
+    QApplication.processEvents()
+    assert win.minimumSizeHint().width() <= 960
+    page = win.panel.scroll.widget()
+    assert page.minimumSizeHint().width() <= win.panel.scroll.viewport().width()
+
+
+def test_dropping_odd_things_is_explained(win, tmp_path, said):
+    win.open(str(tmp_path))
+    win.open(str(tmp_path / "IMG_1.HEIC"))
+    assert "文件夹" in said.text[0] and "JPEG" in said.text[1] and not win.opening
 
 
 def test_every_setting_survives_save_and_is_understood(app, tmp_path):

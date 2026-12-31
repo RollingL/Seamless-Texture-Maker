@@ -9,7 +9,7 @@ import math
 import cv2
 import numpy as np
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import (QBrush, QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform)
+from PySide6.QtGui import (QBrush, QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF, QTransform)
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 BACK = QColor(58, 58, 58)              # 中性灰底，免得影响看颜色
@@ -194,6 +194,7 @@ class PhotoView(Canvas):
     regionEdited = Signal(tuple)
     cornersEdited = Signal(list)
     rulerEdited = Signal(tuple)
+    refused = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__("把材质照片拖到这里，或点左上角“打开照片”\n\n支持 PNG、TIFF、JPEG", parent)
@@ -215,12 +216,24 @@ class PhotoView(Canvas):
         return QRectF(0, 0, self.image.w, self.image.h) if self.image else None
 
     def set_tool(self, tool):
+        if self._grab and tool != self.tool:                  # 拖到一半换了工具：当作没拖过
+            self._undo()
         self.tool = tool
         w, h = (self.image.w, self.image.h) if self.image else (0, 0)
         if w and tool == "四角" and not self.corners:
             self.corners = [[w * a, h * b] for a, b in ((.15, .15), (.85, .15), (.85, .85), (.15, .85))]
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self.update()
+
+    def _undo(self):
+        """放弃正在进行的拖动，恢复原样。"""
+        old, self._grab = self._grab[2], None
+        if self.tool == "四角":
+            self.corners = old
+        elif self.tool == "量长度":
+            self.ruler = old
+        else:
+            self.region, self.suggested = old
 
     # 控制点
     def _handles(self):
@@ -251,6 +264,9 @@ class PhotoView(Canvas):
                 return "move"
         return None
 
+    def _small(self):
+        return bool(self._grab and self.region) and (self.region[2] - self.region[0] < LEAST or self.region[3] - self.region[1] < LEAST)
+
     def _clip(self, q):
         return float(np.clip(q.x(), 0, self.image.w)), float(np.clip(q.y(), 0, self.image.h))
 
@@ -262,7 +278,7 @@ class PhotoView(Canvas):
         x, y = self._clip(self.to_image(e.position()))
         if k is None and self.tool == "区域":
             k = "new"
-        old = self.ruler if self.tool == "量长度" else self.region
+        old = {"量长度": self.ruler, "四角": self.corners and [list(c) for c in self.corners]}.get(self.tool, (self.region, self.suggested))
         if k is None and self.tool == "量长度":              # 没点在两端上：从这里重新拉一条
             k, self.ruler = 1, (x, y, x, y)
         if k is None:
@@ -288,7 +304,7 @@ class PhotoView(Canvas):
             r[2 * k:2 * k + 2] = x, y
             self.ruler = tuple(r)
         else:
-            self.region = self._drag_region(k, (sx, sy), (x, y), old)
+            self.region = self._drag_region(k, (sx, sy), (x, y), old[0])
             self.suggested = False
         self.update()
 
@@ -316,21 +332,25 @@ class PhotoView(Canvas):
     def mouseReleaseEvent(self, e):
         if not self._grab:
             return super().mouseReleaseEvent(e)
-        k, _, old = self._grab
-        self._grab = None
-        if self.tool == "区域":
+        old = self._grab[2]
+        if self.tool == "区域" and not self.region:           # 只点了一下
+            self._undo()
+        elif self.tool == "区域":
             x0, y0, x1, y1 = self.region
-            if x1 - x0 < LEAST or y1 - y0 < LEAST:           # 点了一下或画得太小：不算，恢复原样
-                self.region = old
-            elif self.region != old:
+            if self._small():                                # 点了一下或画得太小：不算，恢复原样
+                if max(x1 - x0, y1 - y0) * self.k() > 8:
+                    self.refused.emit(f"框太小了，宽和高都至少要 {LEAST} 像素（刚才画的是 {x1 - x0:.0f} × {y1 - y0:.0f}）")
+                self._undo()
+            elif self.region != old[0]:
                 self.region = tuple(round(v) for v in self.region)
                 self.regionEdited.emit(self.region)
         elif self.tool == "四角":
             self.cornersEdited.emit(self.corners)
         elif math.dist(self.ruler[:2], self.ruler[2:]) < 20:
-            self.ruler = old
+            self._undo()
         else:
             self.rulerEdited.emit(self.ruler)
+        self._grab = None
         self.update()
 
     def mouseDoubleClickEvent(self, e):
@@ -357,7 +377,13 @@ class PhotoView(Canvas):
             hole = QPainterPath()
             hole.addRect(r)
             p.fillPath(shade - hole, QColor(0, 0, 0, 110))
-            _stroke(p, hole, style=Qt.PenStyle.DashLine if self.suggested else Qt.PenStyle.SolidLine)
+            style = Qt.PenStyle.DashLine if self.suggested else Qt.PenStyle.SolidLine
+            _stroke(p, hole, WARN if self.tool == "区域" and self._small() else MARK, style=style)
+        elif self.region and not self.suggested:               # 四角工具下，自己画的框仍然起作用，淡淡地画出来
+            r = QRectF(self.to_screen(QPointF(*self.region[:2])), self.to_screen(QPointF(*self.region[2:])))
+            p.setPen(QPen(QColor(255, 255, 255, 150), 1, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(r)
         if self.polygon is not None and self.tool == "看图":
             path = QPainterPath()
             path.addPolygon(QPolygonF([self.to_screen(QPointF(x, y)) for x, y in self.polygon]))

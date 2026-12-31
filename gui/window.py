@@ -10,7 +10,7 @@ from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequen
 from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QSplitter,
                                QToolButton, QVBoxLayout, QWidget)
 
-from seamless import __version__, project
+from seamless import __version__, imageio, project
 
 from . import tasks
 from .flow import Flow
@@ -90,6 +90,8 @@ class Window(QMainWindow):
         self.setCentralWidget(body)
         self.say = QLabel("")
         self.statusBar().addWidget(self.say, 1)
+        self.where = QLabel("")
+        self.statusBar().addPermanentWidget(self.where)
         p, v = self.panel, self.photo_view
         p.changed.connect(self._changed)
         p.toolWanted.connect(self._pick_tool)
@@ -100,7 +102,8 @@ class Window(QMainWindow):
         v.regionEdited.connect(self._region_drawn)
         v.cornersEdited.connect(self._corners_moved)
         v.rulerEdited.connect(self._ruler_moved)
-        v.hovered.connect(lambda q: self.tell(f"照片坐标 {q.x():.0f}, {q.y():.0f}"))
+        v.refused.connect(self.tell)
+        v.hovered.connect(lambda q: self.where.setText(f"照片坐标 {q.x():.0f}, {q.y():.0f}"))
 
     def _pane(self, title, view, buttons):
         w = QWidget()
@@ -205,12 +208,22 @@ class Window(QMainWindow):
             e.acceptProposedAction()
 
     def dropEvent(self, e):
-        f = next((u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()), None)
-        if f:
-            self.open(f)
+        files = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        good = [f for f in files if f.lower().endswith((*imageio.READABLE, project.EXT))]
+        if files:
+            e.acceptProposedAction()
+            self.open((good or files)[0])
+        if len(files) > 1 and self.opening:
+            self.tell(f"一次只能打开一张，正在打开 {Path((good or files)[0]).name} …")
 
     def open(self, f):
-        if f.lower().endswith(project.EXT):
+        if Path(f).is_dir():
+            self.alarm("请拖照片", "这是一个文件夹。请把里面的照片拖进来，一次一张。\n\n"
+                       "想一次处理很多张，把照片放进软件文件夹的“照片放这里”，再双击“批量处理.bat”。")
+        elif f.lower().endswith((".heic", ".heif")):
+            self.alarm("打不开这种照片", "这是 iPhone 的 HEIC 照片。请先在 Windows“照片”里另存为 JPEG，再打开。\n\n"
+                       "也可以在 iPhone 的 设置 → 相机 → 格式 里选“兼容性最佳”，以后拍的就是 JPEG。")
+        elif f.lower().endswith(project.EXT):
             self.open_project(f)
         else:
             self.open_photo(f)
@@ -252,13 +265,13 @@ class Window(QMainWindow):
         self.panel.source, self.panel.file_dpi = str(d["路径"].parent), d["dpi"]
         self.panel.reset()
         w, h = d["大小"]
-        self.panel.about.setText(f"{d['路径'].name}\n{w} × {h} 像素，{d['位深']} 位" + (f"，{d['配置']}" if d["配置"] else ""))
         self._pick_tool("看图")
         self._show_area()
         notes = [n for n in d["说明"] if "没有颜色配置" not in n and "JPEG" not in n]
         if d["起伏分"] > 2.2:
             notes.append("这张照片各处的清晰度、反光或纹理差别较大，效果可能一般。能重拍的话，灯光均匀、整张对焦清楚会好很多")
-        self.tell("；".join(notes) or "照片已打开。虚线框是推荐的区域，直接点“开始处理”就行")
+        self.panel.tell_photo(f"{d['路径'].name}\n{w} × {h} 像素，{d['位深']} 位" + (f"，{d['配置']}" if d["配置"] else ""), notes)
+        self.tell("照片已打开。虚线框是推荐的区域，直接点“开始处理”就行")
         self._enable()
         if then:
             then()
@@ -270,7 +283,7 @@ class Window(QMainWindow):
             head, files = project.load(f)
         except (ValueError, OSError) as e:
             return self.alarm("打不开这个工程", tasks.explain(e, True))
-        photo, where = project.find_photo(f, head), head["照片"]["位置"]
+        photo, where, moved = project.find_photo(f, head), head["照片"]["位置"], False
         if photo is None and project.is_network(where) and self.ask("照片在网络位置", f"照片记在网络位置：\n{where}\n\n要去读取吗？", "读取", "不读取"):
             photo = project.find_photo(f, head, network=True)
         if photo is None:
@@ -279,16 +292,20 @@ class Window(QMainWindow):
             photo, _ = QFileDialog.getOpenFileName(self, "找到原来的照片", self.folder("photo"), PHOTOS)
             if not photo:
                 return
-        self.open_photo(str(photo), lambda: self._project_ready(Path(f), head, files))
+            moved = True
+        self.open_photo(str(photo), lambda: self._project_ready(Path(f), head, files, moved))
 
-    def _project_ready(self, path, head, files):
-        self.panel.restore(head["设置"])
+    def _project_ready(self, path, head, files, moved=False):
+        """moved：照片是使用者重新找到的，要提醒保存，下次才不用再找。"""
+        self.panel.restore(head["设置"], head.get("界面"))
         same = head["照片"].get("SHA256") == self.photo["SHA256"]
-        self.path, self.dirty = path, False
-        self.kept = (self.panel.settings(), (head["结果"], head["贴图校验值"], files)) if same and head.get("贴图校验值") else (None, None)
+        self.path, self.dirty = path, moved
+        self.kept = None
+        if head.get("贴图校验值"):
+            self.kept = (self.panel.settings(), (head["结果"], head["贴图校验值"], files)) if same else (None, None)
         self.memory.setValue("project", str(path.parent))
         v, p = self.photo_view, self.panel
-        v.corners, v.ruler = p.corners, p.ruler
+        v.corners, v.ruler = p.corners and [list(c) for c in p.corners], p.ruler
         self._show_area()
         self._enable()
         if not same:
@@ -296,8 +313,10 @@ class Window(QMainWindow):
                        "设置已经载入，请核对后再点“开始处理”。")
         elif head.get("贴图校验值"):
             self.check = head, files
-            self.start()
+            self.start(ask=False)
             self.tell("工程已打开，正在按保存的设置重新计算")
+        else:
+            self.tell("工程已打开。保存时还没有处理结果，点“开始处理”继续")
 
     # 区域、四角、长度
     def _pick_tool(self, name, by_hand=False):
@@ -349,12 +368,14 @@ class Window(QMainWindow):
         self._enable()
 
     # 处理
-    def start(self):
+    def start(self, ask=True):
         if not self.photo or self.busy():
             return
-        lacking = self.panel.missing()
+        self.panel.commit()
+        lacking = self.panel.missing() if ask else None
         if lacking:
             return self.alarm("还差一步", lacking)
+        self._pick_tool("看图")                                     # 处理完多半要拖着看图；处理途中又选了别的工具就随使用者
         self.sending = self.panel.settings()
         try:
             self.job = tasks.Job(self.photo["路径"], self.photo["SHA256"], self.sending, self.room.folder(), self)
@@ -391,7 +412,7 @@ class Window(QMainWindow):
         self.check = None
         self._over()
         self.tell("没有做成")
-        self.alarm("没有做成", said, more)
+        self.alarm("没有做成", said.replace("可用区域", "你画的框"), more)
 
     def _computed(self, folder):
         def failed(said):
@@ -413,7 +434,6 @@ class Window(QMainWindow):
         else:
             self.dirty = True
         self._over()
-        self._pick_tool("看图")
         self._show_area()
         self.tell(said)
         if not fresh:
@@ -447,7 +467,7 @@ class Window(QMainWindow):
         return self.save_as()
 
     def save_as(self):
-        if not self.photo:
+        if not self.photo or self.opening:
             return False
         start = self.path or Path(self.folder("project" if self.memory.value("project") else "photo")) / (self.photo["路径"].stem + project.EXT)
         f, _ = QFileDialog.getSaveFileName(self, "保存工程", str(start), PROJECTS)
@@ -456,6 +476,7 @@ class Window(QMainWindow):
         return self._write(Path(f if f.lower().endswith(project.EXT) else f + project.EXT))
 
     def _write(self, path):
+        self.panel.commit()
         s, done, more = self.panel.settings(), None, ""
         if self.result and self.used == s:                        # 结果和当前设置对得上才一起存
             try:
@@ -467,7 +488,7 @@ class Window(QMainWindow):
         elif self.result or self.kept:
             more = "（设置改过还没重新处理，只存了设置）"
         try:
-            project.save(path, self.photo["路径"], s, self.photo["SHA256"], done)
+            project.save(path, self.photo["路径"], s, self.photo["SHA256"], done, self.panel.draft())
         except OSError as e:
             self.alarm("保存不了", tasks.explain(e, True))
             return False
@@ -488,6 +509,18 @@ class Window(QMainWindow):
     def export(self):
         if not self.result or self.busy():
             return
+        self.panel.commit()
+        if self.used != self.panel.settings():
+            b = QMessageBox(QMessageBox.Icon.Question, "设置改过了", "设置改过以后还没有重新处理，现在导出的是上一次的结果。",
+                            QMessageBox.StandardButton.NoButton, self)
+            again = b.addButton("重新处理", QMessageBox.ButtonRole.AcceptRole)
+            old = b.addButton("仍然导出旧的", QMessageBox.ButtonRole.DestructiveRole)
+            b.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            b.exec()
+            if b.clickedButton() is again:
+                return self.start()
+            if b.clickedButton() is not old:
+                return
         start = Path(self.folder("export")) / f"{self.photo['路径'].stem}_无缝.png"
         f, kind = QFileDialog.getSaveFileName(self, "导出贴图", str(start), ";;".join(KINDS))
         if not f:
@@ -533,6 +566,7 @@ class Window(QMainWindow):
 
     def _may_leave(self):
         """有没保存的改动时先问一句。返回可不可以继续。"""
+        self.panel.commit()
         if not self.dirty or not self.photo:
             return True
         b = QMessageBox(QMessageBox.Icon.Question, "要保存工程吗", "设置或结果还没有保存。", QMessageBox.StandardButton.NoButton, self)

@@ -473,7 +473,7 @@ def _check_uniform(before, warnings):
     ratio = float(np.percentile(detail, 95) / max(np.percentile(detail, 5), 1e-6))
     if spread > 0.10:
         warnings.append(f"照片不同位置的颜色相差较大（约 {spread:.0%}），平铺后会看出色带。"
-                        "只调亮度去不掉，建议用均匀灯光重拍或加拍灰卡")
+                        "只调亮度去不掉，建议用均匀灯光重拍，或加拍一张灰卡（在“更多设置”里选）")
     if ratio > 1.8:
         warnings.append(f"照片各处的清晰度或反光强弱不一致（相差 {ratio:.1f} 倍），接缝两侧质感会不同。"
                         "可能是局部虚焦或反光造成的，建议重拍或换一块区域")

@@ -139,3 +139,68 @@ def test_failed_save_keeps_the_old_project(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         project.save(f, tmp_path / "x.png", {}, "")
     assert f.read_bytes() == old and list(tmp_path.iterdir()) == [f]
+
+
+def test_damaged_or_hostile_projects_are_refused(tmp_path):
+    """改坏的字节、不合理的设置、压缩炸弹：都说“已经损坏”，不崩溃，也不占满内存。"""
+    import io
+    import zipfile
+    f = tmp_path / "a.seamless"
+    small = np.zeros((8, 8, 3), np.uint8)
+    project.save(f, tmp_path / "x.png", {"路线": "随机"}, "", project.bundle({"a": 1}, {"网格": np.zeros((9, 9))}, "abc", small))
+    good, rng = f.read_bytes(), np.random.default_rng(0)
+    for _ in range(300):
+        bad = bytearray(good)
+        for i in rng.integers(0, len(bad), 2):
+            bad[i] = rng.integers(0, 256)
+        f.write_bytes(bad)
+        try:
+            head, files = project.load(f)
+            project.picture(files)
+        except ValueError as e:
+            assert "工程" in str(e)
+    for change in ({"设置": {"可用区域": "1,2,3"}}, {"设置": {"光照强度": "很强"}}, {"照片": ["x"]}, {"设置": [1]}):
+        with zipfile.ZipFile(io.BytesIO(good)) as z:
+            head = json.loads(z.read("工程.json")) | change
+        with zipfile.ZipFile(f, "w") as z:
+            z.writestr("工程.json", json.dumps(head))
+        with pytest.raises(ValueError, match="已经损坏"):
+            project.load(f)
+    with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("工程.json", b" " * (20 << 20))
+    with pytest.raises(ValueError, match="已经损坏"):
+        project.load(f)
+
+
+def test_right_photo_is_found_among_same_names(shot, tmp_path):
+    for d in ("甲", "乙"):
+        (tmp_path / d).mkdir()
+    shutil.copy(shot / "皮 革.png", tmp_path / "甲" / "1.png")
+    (tmp_path / "乙" / "1.png").write_bytes(b"other")
+    sha = imageio.load(tmp_path / "甲" / "1.png").sha256
+    project.save(tmp_path / "甲" / "a.seamless", tmp_path / "甲" / "1.png", {}, sha)
+    shutil.copy(tmp_path / "甲" / "a.seamless", tmp_path / "乙")
+    head, _ = project.load(tmp_path / "乙" / "a.seamless")
+    assert project.find_photo(tmp_path / "乙" / "a.seamless", head) == tmp_path / "甲" / "1.png"
+    head["照片"] = {"位置": r"\\1.2.3.4\s\2.png", "相对工程文件的位置": r"\\1.2.3.4\s\2.png", "SHA256": ""}
+    assert project.is_network(head["照片"]["位置"]) and project.find_photo(tmp_path / "a.seamless", head) is None
+
+
+def test_batch_keeps_results_of_another_photo_with_the_same_name(shot, tmp_path):
+    shutil.copy(shot / "皮 革.png", tmp_path / "1.png")
+    job.run(tmp_path / "1.png", tmp_path / "结果" / "1", {"路线": "随机"})
+    first = (tmp_path / "结果" / "1" / "1_无缝.png").read_bytes()
+    cv2.imencode(".png", np.round(grain(600, 600, 5) * 255).astype(np.uint8))[1].tofile(tmp_path / "1.png")
+    job.run(tmp_path / "1.png", tmp_path / "结果" / "1", {"路线": "随机"})
+    assert (tmp_path / "结果" / "1_旧照片1" / "1_无缝.png").read_bytes() == first
+    assert (tmp_path / "结果" / "1" / "1_无缝.png").read_bytes() != first
+
+
+def test_huge_tiff_is_refused_before_reading(tmp_path):
+    import tifffile
+    tifffile.imwrite(tmp_path / "a.tif", np.zeros((300, 300), np.uint8))
+    with tifffile.TiffFile(tmp_path / "a.tif", mode="r+b") as t:
+        for tag in (256, 257):
+            t.pages[0].tags[tag].overwrite(30000)
+    with pytest.raises(ValueError, match="图片太大"):
+        imageio.load(tmp_path / "a.tif")
