@@ -404,7 +404,7 @@ class Panel(QWidget):
             "自动推荐": "程序挑了一块接起来最不显眼的，照片上的虚线框就是。规则花纹会再放大到够重复",
             "自己画框": "只取你画的框和四个角重叠的部分。想用四个角围成的整块，请改成“自动推荐”" if self.corner_on.isChecked()
             else "在照片上拖出一个框，拖边和角可以调整。避开反光、阴影和虚焦的地方",
-            "整张照片": "整张都用。只适合从头到尾都均匀的照片"}[area])
+            "整张照片": "在整张照片里取尽量大的一块。只适合从头到尾都均匀的照片"}[area])
         name = self.flat.replace("\\", "/").rsplit("/", 1)[-1]
         self.flat_pick.setText(self.flat_pick.fontMetrics().elidedText(f"灰卡：{name}", Qt.TextElideMode.ElideMiddle, 200) if name else "选灰卡照片…")
         self.flat_pick.setToolTip(f"{self.flat}\n\n{FLAT_TIP}" if name else FLAT_TIP)

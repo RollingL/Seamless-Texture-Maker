@@ -25,7 +25,7 @@ SIGHT = 64                 # 人眼在原始大小下比较的是多大一片（
 BAND = 0.17                # 重叠带占区域边长的比例
 PARALLEL = (2.0, 0.6)      # 木纹、拉丝：两边的纹路会一条条对上，纹理差一点看不出来，明暗差一点却很显眼。明暗、纹理各乘这么多
 VISIBLE, WIDTH = 0.38, 0.10       # 差别是 VISIBLE 时，看得出和看不出接缝各占一半；差一个 WIDTH 就明显偏向一边
-AREA = (0.25, 0.85)        # 面积越大重复越疏：面积每缩小到 1/e，要多换来这么多（对数）把握才值得。细纹、大块花纹各一个
+AREA = (0.18, 0.85)        # 面积越大重复越疏：面积每缩小到 1/e，要多换来这么多（对数）把握才值得。细纹、大块花纹各一个
 LINE = 13                  # 连续这么多格都偏离周围，就当作缝线
 SLANT = 5.0                # 斜着的缝线门槛高一些，免得把皱褶当成缝
 ODD = 0.10                 # 不该出现的小格（缝线、标签、破损）每占 1%，等于差别多了这么多
@@ -92,19 +92,31 @@ def _odd(maps):
     return bad
 
 
+def _uneven(v):
+    """几格到十几格大小的块之间差多少（个别特别的块不算）。"""
+    v = v.astype(np.float32)
+    band = cv2.GaussianBlur(v, (0, 0), 1, borderType=cv2.BORDER_REPLICATE) \
+        - cv2.GaussianBlur(v, (0, 0), 6, borderType=cv2.BORDER_REPLICATE)
+    return 1.48 * float(np.median(np.abs(band - np.median(band))))
+
+
 def _patchy(maps):
-    """大块深浅和细纹相比有多强：皮革、织物多在 0.6 以下，石材、拼花多在 1 以上，太小了一眼就看出重复。"""
-    tone = maps["明暗"][0].astype(np.float32)
-    band = cv2.GaussianBlur(tone, (0, 0), 1, borderType=cv2.BORDER_REPLICATE) \
-        - cv2.GaussianBlur(tone, (0, 0), 6, borderType=cv2.BORDER_REPLICATE)
-    wide = 1.48 * float(np.median(np.abs(band - np.median(band)))) / 2
+    """花纹是不是一大块一大块的：皮革、织物多在 0.6 以下，石材、灰泥、拼花多在 1 以上，太小了一眼就看出重复。
+
+    看两样，取大的：大块深浅和细纹相比有多强；粗糙和光滑是不是成块变化（抹过的灰泥，深浅差不多，粗糙处不同）。
+    """
+    wide = _uneven(maps["明暗"][0]) / 2
     fine = np.sqrt(np.mean([np.exp(2 * np.median(v)) for v in maps["细节"][:2]]))
-    return wide / fine
+    rough = np.mean([_uneven(v) for v in maps["细节"]])
+    return max(wide / fine, 10 * rough - 0.8)
 
 
-def worth(rgb):
-    """面积值多少：见 AREA。选大小时，面积的对数乘以它，减去看得出接缝的风险，取最大。"""
-    return float(np.interp(_patchy(measure(rgb)[1]), (0.6, 1.4), AREA))
+def nature(rgb, maps=None):
+    """这是什么样的材质：(面积值多少, 是不是平行纹路)。整张照片只判断一次，挑区域和定大小都用它，免得前后不一致。
+
+    选大小时，面积的对数乘以第一个数，减去看得出接缝的风险，取最大。
+    """
+    return float(np.interp(_patchy(maps or measure(rgb)[1]), (0.6, 1.4), AREA)), parallel(rgb)
 
 
 def check_size(rgb):
@@ -215,8 +227,8 @@ def recommend(rgb, need=(0, 0)):
     c, maps = measure(rgb)
     nh, nw = maps["明暗"][0].shape
     odd = cv2.integral(_odd(maps).astype(np.uint8), sdepth=cv2.CV_64F)
-    match = Match(rgb, c, parallel(rgb))
-    area = np.interp(_patchy(maps), (0.6, 1.4), AREA)
+    area, grained = nature(rgb, maps)
+    match = Match(rgb, c, grained)
     best = None
     short = LEAST * min(H, W)
     for fh in np.linspace(1, short / H, 22):

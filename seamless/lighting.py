@@ -141,38 +141,49 @@ def _wrap(v, s):
     return cv2.GaussianBlur(v, (0, 0), s)[n:-n, n:-n]
 
 
-def _drift(small, cells, light, tint):
-    """规则花纹横竖各重复了 cells 次：减去平均花纹，剩下的缓慢变化不可能是花纹，只能是光线。返回压平它的增益。
+def _split(colour):
+    """这种材质的红绿蓝各占多少亮度，用来把一个变化拆成明暗和颜色两部分。"""
+    w = LUMA * colour
+    return w / w.sum()
 
-    只管整张贴图里起伏一两个来回的那部分，平铺后的格子就是它造成的；每块砖、每根纱自己的深浅不动。
+
+def _drift(small, cells, light, tint):
+    """规则花纹横竖各重复了 cells 次：每个重复的平均亮度本该一样，缓慢变化的部分只能是光线。返回压平它的增益。
+
+    只管整张贴图里起伏一两个来回的那部分，平铺后的格子就是它造成的；每根纱自己的深浅不动。
     """
     nx, ny = cells
+    a, b = min(2, ny // 4), min(2, nx // 4)                   # 重复太少时分不清是光线还是各块自己的深浅，不动
+    if not (a or b):
+        return None
     h, w = small.shape[:2]
     m = max(4, min(32, int(min(h / ny, w / nx))))
-    v = np.log(np.maximum(cv2.resize(small, (nx * m, ny * m), interpolation=cv2.INTER_AREA), 1e-4))
-    v = v - np.tile(v.reshape(ny, m, nx, m, 3).mean(axis=(0, 2)), (ny, nx, 1))
-    F = np.fft.fft2(v, axes=(0, 1)) / (nx * m * ny * m)
-    y, x = (np.arange(h) + 0.5) / h, (np.arange(w) + 0.5) / w
+    v = cv2.resize(small, (nx * m, ny * m), interpolation=cv2.INTER_AREA).reshape(ny, m, nx, m, 3)
+    mean = luminance(v.mean(axis=(0, 2)))
+    solid = mean > 0.5 * np.median(mean)                      # 孔里透出来的东西和表面的光线无关，不算
+    v = np.log(np.maximum(v.transpose(0, 2, 1, 3, 4)[:, :, solid].mean(axis=2), 1e-5))      # 每个重复一个值
+    F = np.fft.fft2(v, axes=(0, 1)) / (nx * ny)
+    y, x = (np.arange(h) + 0.5) / h - 0.5 / ny, (np.arange(w) + 0.5) / w - 0.5 / nx
     out = np.zeros((h, w, 3))
-    a, b = min(2, ny // 4), min(2, nx // 4)                   # 重复太少时分不清是光线还是各块自己的深浅，不动
     for i in range(-a, a + 1):
         for j in range(-b, b + 1):
             if i or j:
-                wave = np.exp(2j * np.pi * i * (y - 0.5 / (ny * m)))[:, None] * np.exp(2j * np.pi * j * (x - 0.5 / (nx * m)))
+                wave = np.exp(2j * np.pi * i * y)[:, None] * np.exp(2j * np.pi * j * x)
                 out += (wave[..., None] * F[i, j]).real
-    level = out @ LUMA
-    return np.clip(np.exp(-light * level[..., None] - tint * (out - level[..., None])), 0.6, 1.6).astype(np.float32)
+    level = (out @ _split(np.exp(v.mean(axis=(0, 1)))))[..., None]
+    return np.clip(np.exp(-light * level - tint * (out - level)), 0.6, 1.6).astype(np.float32)
 
 
-def _sway(v, grain=None):
-    """横跨整张贴图只起伏一个来回的那部分，平铺后的格子主要是它造成的。
+def _sway(v, grain=None, times=1):
+    """横跨整张贴图只起伏一个（或 times 个）来回的那部分，平铺后的格子主要是它造成的。
 
     木纹横着看，宽窄深浅本来就不同，只算顺着纹路方向的。
     """
     h, w = v.shape[:2]
     F = np.fft.fft2(v, axes=(0, 1))
     keep = np.zeros((h, w), np.float32)
-    keep[np.ix_((0, 1, -1), (0, 1, -1))] = 1
+    few = range(-times, times + 1)
+    keep[np.ix_(few, few)] = 1
     keep[0, 0] = 0
     if grain == "竖向":
         keep[:, 1:] = 0
@@ -185,8 +196,8 @@ def settle(tile, light=1.0, tint=1.0, work=400, reach=0.06, least=0, cells=None,
     """成品上最后压平一次残留的缓慢明暗和偏色，它们平铺后会连成格子。
 
     细纹为主的材质（皮革、绒面、织物、磨砂膜），缓慢起伏和最细的纹理相比不到三分之一，可以放心全部压平。
-    大理石、木纹、幻彩膜这类材质，大块的深浅或颜色就是花纹本身，只压掉横跨整张贴图的那一个来回。
-    返回缩小的三通道增益，不需要处理时返回 None。
+    大理石、木纹、幻彩膜这类材质，大块的深浅或颜色就是花纹本身，只压掉横跨整张贴图的那一个来回
+    （颜色两个来回：幻彩的颜色变得快）。返回缩小的三通道增益，不需要处理时返回 None。
     """
     h, w = tile.shape[:2]
     k = max(1.0, min(h, w) / work)
@@ -194,10 +205,13 @@ def settle(tile, light=1.0, tint=1.0, work=400, reach=0.06, least=0, cells=None,
     small = cv2.resize(tile, size, interpolation=cv2.INTER_AREA)
     first = _drift(small, cells, light, tint) if cells else None
     near = max(reach * min(size), least / k)                  # 规则花纹：至少跨一个重复，免得把花纹本身匀掉
+    if least and near > 0.2 * min(size):                      # 重复太少，分不清花纹和光线
+        return first
     # 毛孔、孔洞、深缝不算在内，不然孔密的地方会被当成阴影提亮，材料的底色反而变花
     f = max(1.0, min(h, w) / 1280)
     mid = cv2.resize(tile, (round(w / f), round(h / f)), interpolation=cv2.INTER_AREA) if f > 1 else tile
-    keep = (~dark_spots(luminance(mid), 2 * near * k / f)).astype(np.float32)
+    keep = ~dark_spots(cv2.GaussianBlur(luminance(mid), (0, 0), 2.0), 2 * near * k / f)       # 单个的暗像素是纹理，不是孔
+    keep = np.where(keep.mean() > 0.75, keep, True).astype(np.float32)                       # 暗的地方太多，也是纹理本身
     solid = cv2.resize(mid * keep[..., None], size, interpolation=cv2.INTER_AREA)
     keep = cv2.resize(keep, size, interpolation=cv2.INTER_AREA)
     if first is not None:
@@ -223,11 +237,11 @@ def settle(tile, light=1.0, tint=1.0, work=400, reach=0.06, least=0, cells=None,
     if not whole and dose * max(light, tint) < 0.05:
         return first
 
-    def pick(v, near, dose):
-        return dose * (v - v.mean(axis=(0, 1))) + (whole and (1 - dose) * _sway(near, grain))
+    def pick(v, near, dose, times):
+        return dose * (v - v.mean(axis=(0, 1))) + (whole and (1 - dose) * _sway(near, grain, times))
     low, hue = slow(s) if dose else (level, colour)
-    g = np.exp(-light * pick(low, level, dose)[..., None]
-               - tint * pick(hue, colour, dose * float(np.clip((0.08 - stain) / 0.03, 0, 1))))
+    g = np.exp(-light * pick(low, level, dose, 1)[..., None]
+               - tint * pick(hue, colour, dose * float(np.clip((0.08 - stain) / 0.03, 0, 1)), 2))
     return np.clip(g if first is None else g * first, 0.6, 1.6).astype(np.float32)
 
 

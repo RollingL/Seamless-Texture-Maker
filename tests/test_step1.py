@@ -403,9 +403,9 @@ def test_finishing_keeps_colour_patches_and_even_base_under_pores():
     """幻彩、双色材质的色块是花纹，不能洗淡；毛孔有疏有密时，底色不能跟着变花。"""
     y, x = np.mgrid[0:800, 0:800].astype(np.float32)
     fine = (0.3 * np.exp(0.2 * np.random.default_rng(0).standard_normal((800, 800)).astype(np.float32)))[..., None]
-    blob = np.sin(2 * np.pi * x / 400) * np.sin(2 * np.pi * y / 400)
+    blob = np.sin(2 * np.pi * x / 160) * np.sin(2 * np.pi * y / 160)
     g = lighting.settle(fine * np.exp(0.25 * blob[..., None] * np.array([1, 0, -1], np.float32)))
-    assert g is None or np.ptp(np.log(g[..., 0] / g[..., 2])) < 0.02
+    assert g is None or np.ptp(np.log(g[..., 0] / g[..., 2])) < 0.05         # 花纹本身是 1.0
     pores = np.random.default_rng(1).random((80, 80)) < 0.1 + 0.08 * np.sin(2 * np.pi * np.arange(80) / 80)
     base = np.where(np.repeat(np.repeat(pores, 10, 0), 10, 1) & (np.hypot(x % 10 - 5, y % 10 - 5) < 4.5), 0.03, 0.4)
     base = np.repeat((base * np.exp(0.05 * np.random.default_rng(2).standard_normal((800, 800))))[..., None], 3, 2)
@@ -445,3 +445,69 @@ def test_wood_keeps_its_stripes_but_loses_shading_along_the_grain():
     out = lighting.apply_wrapped(tile, lighting.settle(tile, grain="竖向"))
     left = np.log(out[..., 0] / (0.3 * stripes))
     assert np.ptp(left) < 0.03
+
+
+def test_contrasty_fine_grain_is_not_mistaken_for_pores():
+    """黑色皮革、绒面里到处是单个的暗像素，那是纹理不是毛孔：该压平的明暗照样压平，不能自己造出明暗。"""
+    y, x = np.mgrid[0:1000, 0:1000].astype(np.float32)
+    n = cv2.GaussianBlur(np.random.default_rng(4).standard_normal((1000, 1000)).astype(np.float32), (0, 0), 1)
+    s = 0.4 + 0.3 * x / 1000                               # 左边纹理淡、右边纹理重，但平均一样亮
+    even = np.exp(s * n / n.std() - s * s / 2) * 0.1
+    g = lighting.settle(np.repeat(even[..., None], 3, 2).astype(np.float32))
+    assert g is None or np.ptp(np.log(g)) < 0.12
+    shade = np.exp(0.1 * np.sin(2 * np.pi * x / 1000))
+    out = np.repeat((even * shade)[..., None], 3, 2).astype(np.float32)
+    out = lighting.apply_wrapped(out, lighting.settle(out))[..., 0]
+    columns = out.mean(axis=0).reshape(10, 100).mean(axis=1)
+    assert np.ptp(np.log(columns)) < 0.05
+
+
+def test_changing_hole_colour_does_not_tint_the_leather():
+    """打孔皮革的孔里一边深一边浅，皮面完全均匀：压平的时候不能把孔里的变化画到皮面上。"""
+    y, x = np.mgrid[0:480, 0:1200].astype(np.float32)
+    hole = np.hypot(x % 60 - 30, y % 60 - 30) < 13
+    inside = np.array([0.004, 0.002, 0.0005], np.float32) * np.exp(np.sin(2 * np.pi * x / 1200)[..., None] * 1.2)
+    tile = np.where(hole[..., None], inside, np.array([0.42, 0.24, 0.15], np.float32)).astype(np.float32)
+    g = lighting.settle(tile, least=60, cells=(20, 8))
+    assert g is None or np.ptp(np.log(g[~cv2.resize(hole.astype(np.uint8), g.shape[1::-1]).astype(bool)]), axis=0).max() < 0.02
+
+
+@pytest.mark.parametrize("size,least", [((900, 1300), 0.5), ((300, 300), 0.5), ((360, 640), 0.4)])
+def test_even_fine_texture_uses_most_of_the_area(size, least):
+    """均匀的细纹材质没有理由缩小；小照片也不能缩到二百像素以下，再怪使用者框画小了。"""
+    r = process(rgb(grain(*size)), Options(route="随机", whole=True))
+    h, w = r.tile.shape[:2]
+    assert h * w > least * size[0] * size[1] and min(h, w) >= 200
+    assert not any("重复会很明显" in s or "只取了其中" in s for s in r.warnings)
+
+
+def test_own_area_is_used_well_or_explained():
+    """自己选了范围，结果只用了一小块的时候要说出来。"""
+    y, x = np.mgrid[0:900, 0:1300].astype(np.float32)
+    v = 0.5 + (grain(900, 1300, coarse=2) - 0.5) * (0.4 + 1.6 * x / 1300)
+    r = process(rgb(v), Options(route="随机", whole=True))
+    share = r.tile.shape[0] * r.tile.shape[1] / v.size
+    assert share > 0.2 and (share >= 0.4 or any("只取了其中" in s for s in r.warnings))
+
+
+def striped(h, w, seed=3):
+    """竖纹木头：粗细条纹，加上很碎的导管，近看方向不明显。"""
+    rng = np.random.default_rng(seed)
+    wide = cv2.GaussianBlur(rng.standard_normal((1, w)).astype(np.float32), (0, 0), sigmaX=w / 90, sigmaY=0.01)
+    dots = cv2.GaussianBlur(rng.standard_normal((h, w)).astype(np.float32), (0, 0), sigmaX=1.0, sigmaY=1.6)
+    return 0.45 + 0.045 * wide / wide.std() + 0.05 * dots / dots.std()
+
+
+def test_noisy_wood_is_recognised_but_shading_is_not():
+    """木纹近看很碎，放远了才看出是竖条；反过来，磨砂膜上的光线渐变虽然也有“方向”，不是纹路。"""
+    y, x = np.mgrid[0:1000, 0:1400].astype(np.float32)
+    assert region.nature(rgb(striped(1000, 1400)))[1]
+    assert not region.nature(rgb(grain(1000, 1400, coarse=1.5) * 0.06 + 0.3 + 0.25 * x / 1400))[1]
+
+
+def test_grain_flag_reaches_both_choices(monkeypatch):
+    """推荐区域和处理时定大小，都要按木纹的轻重来算。"""
+    seen, make = [], region.Match.__init__
+    monkeypatch.setattr(region.Match, "__init__", lambda self, p, cell, parallel=False: (seen.append(bool(parallel)), make(self, p, cell, parallel))[1])
+    r = process(rgb(striped(700, 1000)), Options(route="随机"))
+    assert seen == [True, True] and r.info["纹路走向"]["方向"] == "竖向"

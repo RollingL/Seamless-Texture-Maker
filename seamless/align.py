@@ -158,12 +158,19 @@ def closure(ext, size, band, period):
 def grain_direction(lum):
     """整张图纹路的走向和一致程度。返回 (角度, 一致程度)：角度是纹路和横向的夹角（-90~90 度，向右下为正），
     一致程度 1 表示所有纹路平行，0 表示没有方向。粗细不同的纹路各看一遍，取方向最一致的。"""
-    return max((_direction(lum, s) for s in (1.0, 2.2, 5.0)), key=lambda v: v[1])
+    lum = lum.astype(np.float32)
+    # 先减去更大范围的平均：光线的渐变也有“方向”，不能当成纹路
+    found = [_direction(lum - cv2.GaussianBlur(lum, (0, 0), 3 * s), s) for s in (1.0, 2.2, 5.0, 10.0)]
+    found[-1] = found[-1][0], 0.9 * found[-1][1]               # 最粗的一档容易混进光线，打个折扣
+    angle, along = max(found, key=lambda v: v[1])
+    if all(abs((a - angle + 90) % 180 - 90) < 10 for a, _ in found):
+        along = max(along, min(v for _, v in found) / 0.7)     # 细木纹单看哪一档都不突出，但粗细各档的方向完全一致
+    return angle, min(along, 1.0)
 
 
-def parallel(angle, along):
+def parallel(angle, along, least=GRAIN):
     """纹路是不是木纹、拉丝这类互相平行的，而且离横平竖直不远。"""
-    return along > GRAIN and abs((angle + 45) % 90 - 45) <= 20
+    return along > least and abs((angle + 45) % 90 - 45) <= 20
 
 
 def _direction(lum, blur):

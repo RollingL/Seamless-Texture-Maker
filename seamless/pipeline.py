@@ -191,11 +191,12 @@ def _features(view, sharp=None):
             0.06 * skew.astype(np.float32), 0.10 * (xx - yy) / total, 0.20 * xy / total, *more]
 
 
-def _choose_place(view, valid, sizes, bands, stride, sharp=None, risk=None):
+def _choose_place(view, valid, sizes, bands, stride, sharp=None, risk=None, by_risk=False):
     """在缩小图上逐个尝试大小和位置，挑重叠带两侧最接近的。
 
     sizes 里是 (宽, 高, 面积得分)，单位为缩小图像素。返回 (分数, 宽, 高, x, y, 横带, 纵带)。
-    risk(宽, 高, 横带, 纵带, Y, X) 给出每个位置看得出接缝的风险。
+    risk(宽, 高, 横带, 纵带, Y, X) 给出每个位置看得出接缝的风险。by_risk：取多大只看风险和面积，
+    和推荐区域时同一套算法；缩小图上的差别只用来在同样大小里挑位置，它总是偏向小的。
     """
     H, W = valid.shape
     bad = cv2.integral((~valid).astype(np.uint8), sdepth=cv2.CV_64F)
@@ -241,7 +242,7 @@ def _choose_place(view, valid, sizes, bands, stride, sharp=None, risk=None):
     if not found:
         return None
     norm = float(np.median([f[0] for f in found])) + 1e-9
-    e, bonus, *rest = min(found, key=lambda f: f[0] / norm - f[1])
+    e, bonus, *rest = min(found, key=lambda f: -f[1] if by_risk else f[0] / norm - f[1])
     return (e / norm - bonus, *rest)
 
 
@@ -399,8 +400,11 @@ def _scale_spread(X, Y, s, ok):
     return float(hi / max(lo, 1e-12) - 1)
 
 
-def _random_plan(plane, opt, info, warnings, timer, least=0.40):
-    """随机路线：在可用区域里挑大小和位置，让重叠带两侧尽量接近。"""
+def _random_plan(plane, opt, info, warnings, timer, least, nature, own):
+    """随机路线：在可用区域里挑大小和位置，让重叠带两侧尽量接近。
+
+    least 是边长至少占可用区域的多少，nature 见 region.nature，own 表示范围是使用者自己定的。
+    """
     with timer.step("选区"):
         h, w = plane.image.shape[:2]
         k = max(1.0, max(h, w) / 900)
@@ -415,13 +419,15 @@ def _random_plan(plane, opt, info, warnings, timer, least=0.40):
         grain = None
         R = np.eye(2)
         cell = max(12, round(min(h, w) / region.CELLS))
-        match = region.Match(plane.image, cell, align.parallel(angle, along))
         # 光照增益到了上下限的地方（几乎全黑或反光）校正不过来，尽量不选
         ok = cv2.resize(plane.usable.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
         inside = np.ones((H, W), bool)
-        if align.parallel(angle, along):
+        area, grained = nature
+        if align.parallel(angle, along, 0.8 * align.GRAIN if grained else align.GRAIN):      # 整张看是木纹，局部弱一点也算
             grain = "竖向" if abs(angle) > 45 else "横向"
             info["纹路走向"] = {"方向": grain, "一致程度": round(along, 2), "转正角度": round(turn, 2)}
+        match = region.Match(plane.image, cell, grain is not None)
+        if grain:
             if abs(turn) > 0.2:                        # 纹路没摆正，转正以后再取，接缝才对得上
                 c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
                 R = np.array([[c, -s], [s, c]])
@@ -444,9 +450,9 @@ def _random_plan(plane, opt, info, warnings, timer, least=0.40):
         def risk(*place):
             return match.risk(*place, k / cell)
 
-        area = region.worth(plane.image)
 
-        def choose(low_w, low_h):
+        def choose(low_w, low_h, side=0, shape=99.0):
+            """边长从整块缩到 low_w、low_h 倍。side 是最少多少像素，shape 是长边最多是短边的几倍。"""
             sizes, bands = [], []
             for fw in np.linspace(1.0, low_w, 16):
                 for fh in np.linspace(1.0, low_h, 16):
@@ -454,16 +460,18 @@ def _random_plan(plane, opt, info, warnings, timer, least=0.40):
                     bh = min(max(0.17 * h * fh, 48), 900, 0.3 * h * fh)
                     tw = min(w * fw - bw - 4, opt.max_side)
                     th = min(h * fh - bh - 4, opt.max_side)
+                    if min(tw, th) < side + k or max(tw, th) > shape * min(tw, th):
+                        continue
                     sizes.append((int(tw / k), int(th / k), area * float(np.log(fw * fh))))
                     bands.append((max(2, int(bw / k)), max(2, int(bh / k))))
-            return _choose_place(view, ok, sizes, bands, stride, sharp, risk) \
-                or _choose_place(view, inside, sizes, bands, stride, sharp, risk)
+            return _choose_place(view, ok, sizes, bands, stride, sharp, risk, True) \
+                or _choose_place(view, inside, sizes, bands, stride, sharp, risk, True)
         # 照片明暗差别大时，宁可小一点也要均匀；木纹有醒目的山形纹，太小了一眼就看出重复
         least = max(least, 0.55) if grain else least
-        best = choose(least, least)
-        if best is None:           # 框窄、纹路又斜，转正以后放不下这么大的一块。长边可以短到和短边差不多，短边尽量留着
-            short = min(w, h)
-            best = choose(0.3 * short / w, 0.3 * short / h) or choose(0.1 * short / w, 0.1 * short / h)
+        best = choose(least, least, region.SMALLEST)
+        if best is None:           # 框窄、纹路又斜，转正以后放不下这么大的一块：长边缩到和短边差不多，短边尽量留着
+            low = 0.1 * min(w, h) / w, 0.1 * min(w, h) / h
+            best = choose(*low, region.SMALLEST, 3) or choose(*low, 0, 2) or choose(*low)
             if best is None:
                 raise ValueError("可用的地方太窄，纹路又是斜的，转正以后放不下一块贴图。请把框画宽一点，或者用纹路摆正的照片")
         size = (min(opt.max_side, int(best[1] * k)), min(opt.max_side, int(best[2] * k)))
@@ -473,8 +481,12 @@ def _random_plan(plane, opt, info, warnings, timer, least=0.40):
         origin = np.floor(np.array([max(0, ox), max(0, oy)]))
     info["选区"] = {"起点像素": origin.tolist(), "贴图横向在照片里的倾斜角": round(turn, 2) if R[0, 1] else 0.0}
     if min(size) < region.SMALLEST:
-        warnings.append(f"贴图只有 {size[0]}×{size[1]} 像素，平铺后重复会很明显。请把框画大一点"
-                        + ("，或者用纹路摆正的照片" if R[0, 1] else ""))
+        warnings.append(f"贴图只有 {size[0]}×{size[1]} 像素，平铺后重复会很明显。"
+                        + ("请把框画大一点" if own and not opt.whole else "这张照片能用的地方太小，请换一张大一点的")
+                        + ("，或者把纹路摆正再拍" if R[0, 1] else ""))
+    elif own and max(size) < opt.max_side and size[0] * size[1] < 0.4 * w * h:
+        warnings.append(f"所选范围里各处质感不太一致，只取了其中约 {size[0] * size[1] / (w * h):.0%} 做贴图（照片上画出来的那块）。"
+                        "想用得更满，请选更均匀的地方")
 
     mid = np.array([(w - 1) / 2, (h - 1) / 2])
 
@@ -721,7 +733,10 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
     if plan is None:
         route = "随机"
         small = np.sqrt(np.prod(plane.image.shape[:2]) / np.prod(rgb.shape[:2])) if free else 1.0
-        plan = _random_plan(plane, opt, info, warnings, timer, float(np.clip(0.30 / small, 0.40, 0.85)))
+        with timer.step("选区"):
+            nature = region.nature(rgb)
+        # 使用者自己定的范围，尽量用满
+        plan = _random_plan(plane, opt, info, warnings, timer, float(np.clip(0.30 / small, 0.40 if free else 0.60, 0.85)), nature, not free)
 
     (w, h), (bw, bh) = plan["size"], plan["band"]
     with timer.step("重采样"):
