@@ -13,7 +13,7 @@ import numpy as np
 from .color import LUMA
 
 CELLS = 56                 # 短边大约分成这么多格
-LEAST = 0.30               # 推荐区域的边长不小于照片的这个比例
+LEAST = 0.30               # 推荐区域的边长不小于照片短边的这个比例
 FEW = 500                  # 也尽量不小于这么多像素，太小了一眼就看出重复
 SMALLEST = 200             # 照片和区域的边长至少要这么多像素
 BANDS = (1.0, 2.5, 6.0, 14.0)
@@ -22,9 +22,10 @@ TURN, TONE = 0.35, 0.30    # 纹路走向、明暗的分量
 INSIDE = 0.5               # 区域内部起伏的分量
 SIGHT = 64                 # 人眼在原始大小下比较的是多大一片（像素）
 BAND = 0.17                # 重叠带占区域边长的比例
-VISIBLE, WIDTH = 0.38, 0.072      # 差别是 VISIBLE 时，看得出和看不出接缝各占一半；差一个 WIDTH 就明显偏向一边
-AREA = 0.25                # 面积越大重复越疏：面积每缩小到 1/e，要多换来这么多（对数）把握才值得
+VISIBLE, WIDTH = 0.38, 0.10       # 差别是 VISIBLE 时，看得出和看不出接缝各占一半；差一个 WIDTH 就明显偏向一边
+AREA = (0.25, 0.85)        # 面积越大重复越疏：面积每缩小到 1/e，要多换来这么多（对数）把握才值得。细纹、大块花纹各一个
 LINE = 13                  # 连续这么多格都偏离周围，就当作缝线
+SLANT = 5.0                # 斜着的缝线门槛高一些，免得把皱褶当成缝
 ODD = 0.10                 # 不该出现的小格（缝线、标签、破损）每占 1%，等于差别多了这么多
 
 
@@ -58,10 +59,21 @@ def measure(rgb):
     return c, out
 
 
+def _strokes():
+    """各个方向的细长窗口：横、竖，以及中间每隔约 11 度一个。"""
+    out, half = [], LINE // 2
+    for a in np.pi * np.arange(16) / 16:
+        k = np.zeros((LINE, LINE), np.float32)
+        end = np.array([np.cos(a), np.sin(a)]) * half
+        cv2.line(k, *(tuple(int(round(v * 16)) for v in half + s * end) for s in (-1, 1)), 1.0, 1, cv2.LINE_AA, 4)
+        out.append(k / k.sum())
+    return out
+
+
 def _odd(maps):
     """和周围明显不一样的小格：缝线、标签、破损、背景的边。"""
     bad = np.zeros(maps["明暗"][0].shape, bool)
-    lines = {(1, LINE): [], (LINE, 1): []}
+    lines = [[] for _ in range(16)]
     for name, least, floor in (("细节", 0.5, 0.04), ("明暗", 0.5, 0.02), ("颜色", 0.15, 0.006)):
         for f in maps[name]:
             around = f.astype(np.float32)
@@ -69,13 +81,23 @@ def _odd(maps):
                 around = cv2.medianBlur(around, 5)
             d = f - around
             bad |= np.abs(d) > max(least, 6 * 1.48 * float(np.median(np.abs(d))))
-            for size, found in lines.items():
-                run = cv2.blur(d, size, borderType=cv2.BORDER_REFLECT)
+            for k, found in zip(_strokes(), lines):
+                run = cv2.filter2D(d, cv2.CV_32F, k, borderType=cv2.BORDER_REFLECT)
                 found.append(run / max(floor, 1.48 * float(np.median(np.abs(run)))))
-    for found in lines.values():          # 细长的缝线、拼缝：单格不明显，十几格都朝一个方向偏才看得出
-        line = np.sqrt(np.mean(np.square(found), axis=0)) > 3.5
+    for i, found in enumerate(lines):    # 细长的缝线、拼缝：单格不明显，十几格都朝一个方向偏才看得出
+        line = np.sqrt(np.mean(np.square(found), axis=0)) > (3.5 if i % 8 == 0 else SLANT)
         bad |= cv2.dilate(line.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0      # 离缝线远一点
     return bad
+
+
+def _patchy(maps):
+    """大块深浅和细纹相比有多强：皮革、织物多在 0.6 以下，石材、拼花多在 1 以上，太小了一眼就看出重复。"""
+    tone = maps["明暗"][0].astype(np.float32)
+    band = cv2.GaussianBlur(tone, (0, 0), 1, borderType=cv2.BORDER_REPLICATE) \
+        - cv2.GaussianBlur(tone, (0, 0), 6, borderType=cv2.BORDER_REPLICATE)
+    wide = 1.48 * float(np.median(np.abs(band - np.median(band)))) / 2
+    fine = np.sqrt(np.mean([np.exp(2 * np.median(v)) for v in maps["细节"][:2]]))
+    return wide / fine
 
 
 def check_size(rgb):
@@ -122,15 +144,14 @@ class Match:
         n = h * w
         return np.sqrt(np.maximum(_box(two, Y, X, h, w) / n - sum((_box(I, Y, X, h, w) / n) ** 2 for I in one), 0))
 
-    def warp(self, M):
-        """跟着画面一起转正。M 是缩小前的坐标下的 2×3 矩阵（输出到输入）。"""
-        c = self.cell
-        M = np.c_[M[:, :2], (M[:, 2] + M[:, :2] @ np.full(2, (c - 1) / 2) - (c - 1) / 2) / c]
-        h, w = self.maps.shape[:2]
-        self.maps = np.dstack([cv2.warpAffine(self.maps[..., k:k + 4], M, (w, h), borderMode=cv2.BORDER_REPLICATE,
-                                              flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
-                               for k in range(0, self.maps.shape[2], 4)])
-        self._cache = {}
+    def at(self, x, y):
+        """换到另一张网格上（转正、拉直以后的画面）。x、y 是每个新格子的中心在原画面里的像素位置。"""
+        new = object.__new__(Match)
+        x, y = (((v + 0.5) / self.cell - 0.5).astype(np.float32) for v in (x, y))
+        new.maps = np.dstack([cv2.remap(self.maps[..., k:k + 4], x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                              for k in range(0, self.maps.shape[2], 4)])
+        new._cache = {}
+        return new
 
     def _pair(self, axis, step, band):
         """相隔 step 的两条重叠带，沿接缝每一小段的差别（四次方的累加表，差得最多的几段说了算）。"""
@@ -143,11 +164,21 @@ class Match:
         return self._cache[axis, step, band]
 
     def gap(self, w, h, bw, bh, Y, X):
-        """贴图宽 w 高 h、重叠带 bw 和 bh（都以格为单位）放在 (X, Y) 时，两条接缝的差别，加上内部的起伏。"""
+        """贴图宽 w 高 h、重叠带 bw 和 bh（都以格为单位）放在 (X, Y) 时，较差那条接缝的差别，加上内部的起伏。"""
         a, b = self._pair(1, w, bw), self._pair(0, h, bh)
         left = np.maximum(a[Y + h, X] - a[Y, X], 0) / h
         top = np.maximum(b[X + w, Y] - b[X, Y], 0) / w
-        return (left ** 0.25 + top ** 0.25) / 2 + INSIDE * self._spread(h + bh, w + bw, Y, X)
+        return np.maximum(left, top) ** 0.25 + INSIDE * self._spread(h + bh, w + bw, Y, X)
+
+
+    def risk(self, w, h, bw, bh, Y, X, unit):
+        """贴图放在各个位置时看得出接缝的风险。参数以缩小图像素为单位，unit 是每个缩小图像素合多少格。"""
+        gh, gw = self.maps.shape[:2]
+        w, h, bw, bh = (max(1, round(v * unit)) for v in (w, h, bw, bh))
+        bw, bh = min(bw, gw - 1), min(bh, gh - 1)
+        w, h = min(w, gw - bw), min(h, gh - bh)
+        Y, X = (np.minimum(np.round(v * unit).astype(int), top) for v, top in ((Y, gh - h - bh), (X, gw - w - bw)))
+        return risk(self.gap(w, h, bw, bh, Y, X))
 
 
 def risk(gap):
@@ -167,9 +198,11 @@ def recommend(rgb, need=(0, 0)):
     nh, nw = maps["明暗"][0].shape
     odd = cv2.integral(_odd(maps).astype(np.uint8), sdepth=cv2.CV_64F)
     match = Match(rgb, c)
+    area = np.interp(_patchy(maps), (0.6, 1.4), AREA)
     best = None
-    for fh in np.linspace(1, LEAST, 22):
-        for fw in np.linspace(1, LEAST, 22):
+    short = LEAST * min(H, W)
+    for fh in np.linspace(1, short / H, 22):
+        for fw in np.linspace(1, short / W, 22):
             h, w = max(4, round(nh * fh)), max(4, round(nw * fw))
             if not 0.33 <= h / w <= 3 and (fh < 1 and fw < 1) or w * c < min(max(need[0], FEW), (nw - 1) * c) \
                     or h * c < min(max(need[1], FEW), (nh - 1) * c) or w < nw and w * c < SMALLEST or h < nh and h * c < SMALLEST:
@@ -178,7 +211,7 @@ def recommend(rgb, need=(0, 0)):
             n = h * w
             bw, bh = max(1, round(BAND * w)), max(1, round(BAND * h))
             gap = match.gap(w - bw, h - bh, bw, bh, Y, X)
-            cost = risk(gap + ODD * 100 * _box(odd, Y, X, h, w) / n) - AREA * np.log(n / (nh * nw))
+            cost = risk(gap + ODD * 100 * _box(odd, Y, X, h, w) / n) - area * np.log(n / (nh * nw))
             i = np.unravel_index(np.argmin(cost), cost.shape)
             if best is None or cost[i] < best[0]:
                 best = (float(cost[i]), float(gap[i]), int(X[i]), int(Y[i]), w, h)

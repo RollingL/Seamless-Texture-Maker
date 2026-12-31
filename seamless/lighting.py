@@ -141,7 +141,7 @@ def _wrap(v, s):
     return cv2.GaussianBlur(v, (0, 0), s)[n:-n, n:-n]
 
 
-def settle(tile, light=1.0, tint=1.0, work=400, reach=0.06):
+def settle(tile, light=1.0, tint=1.0, work=400, reach=0.06, least=0):
     """成品上最后压平一次残留的缓慢明暗和偏色，它们平铺后会连成格子。
 
     只用在细纹为主的材质（皮革、绒面、织物、磨砂膜）上：缓慢起伏和最细的纹理相比不到三分之一。
@@ -150,7 +150,7 @@ def settle(tile, light=1.0, tint=1.0, work=400, reach=0.06):
     k = max(1.0, min(tile.shape[:2]) / work)
     small = cv2.resize(tile, None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA) if k > 1 else tile
     log = np.log(np.maximum(luminance(small), 1e-4))
-    near = reach * min(log.shape)
+    near = max(reach * min(log.shape), least / k)             # 规则花纹：至少跨一个重复，免得把花纹本身匀掉
     share = float(_wrap(log, near).std() / max((log - _wrap(log, 2.0)).std(), 1e-6))
     # 纹理颗粒有多大：哪一档粗细的起伏最强。压平的范围至少是颗粒的几倍，免得把颗粒本身抹平
     sizes, prev, power = 2.0 ** np.arange(6), log, []
@@ -158,7 +158,7 @@ def settle(tile, light=1.0, tint=1.0, work=400, reach=0.06):
         low = _wrap(log, s)
         power.append(float((prev - low).var()))
         prev = low
-    s = max(near, 2.5 * sizes[int(np.argmax(power))])
+    s = near if least else max(near, 2.5 * sizes[int(np.argmax(power))])
     if s > 0.2 * min(log.shape):
         return None
     dose = float(np.clip((0.44 - share) / 0.12, 0, 1))

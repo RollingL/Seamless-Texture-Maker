@@ -313,6 +313,13 @@ def _lattice_plan(plane, opt, info, warnings, timer):
         valid &= good > 0.5
         cell = float(max(a, b))
         best = None
+        fine = max(2, min(nu, nv) // 70)                       # 质感差别在原始大小下量，再搬到拉直后的画面上比
+        half = fine // 2
+        match = region.Match(plane.image, max(12, round(min(h0, w0) / region.CELLS))).at(
+            px[half::fine, half::fine], py[half::fine, half::fine])
+
+        def risk(*place):
+            return match.risk(*place, 1 / fine)
         for shrink in (1.25, 1.0, 0.7):
             sizes, bands = [], []
             pk, qk = p / k, q / k
@@ -346,7 +353,7 @@ def _lattice_plan(plane, opt, info, warnings, timer):
                 if len(lst) >= 24:
                     break
             if lst:
-                best = _choose_place(view, valid, lst, bnd, max(1, min(nu, nv) // 160))
+                best = _choose_place(view, valid, lst, bnd, max(1, min(nu, nv) // 160), risk=risk)
                 if best:
                     i = next(i for i, (l, bb) in enumerate(zip(lst, bnd))
                              if (l[0], l[1], *bb) == (best[1], best[2], best[5], best[6]))
@@ -424,36 +431,36 @@ def _random_plan(plane, opt, info, timer, least=0.40):
                 view = cv2.warpAffine(view, M, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                                       borderMode=cv2.BORDER_REFLECT)
                 full = np.array([(w - 1) / 2, (h - 1) / 2])
-                match.warp(np.c_[R, full - R @ full])
+                gh, gw = match.maps.shape[:2]
+                grid = np.stack(np.meshgrid(np.arange(gw), np.arange(gh)), -1) * cell + (cell - 1) / 2
+                match = match.at(*np.moveaxis((grid - full) @ R.T + full, -1, 0))
                 sharp = cv2.warpAffine(sharp, M, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                                        borderMode=cv2.BORDER_REFLECT)
                 inside = cv2.warpAffine(np.ones((H, W), np.float32), M, (W, H),
                                         flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP) > 0.99
                 ok = inside & (cv2.warpAffine(ok.astype(np.float32), M, (W, H),
                                               flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP) > 0.5)
-        sizes, bands = [], []
-        # 照片明暗差别大时，宁可小一点也要均匀；木纹有醒目的山形纹，太小了一眼就看出重复
-        least = max(least, 0.55) if grain else least
-        for fw in np.linspace(1.0, least, 16):
-            for fh in np.linspace(1.0, least, 16):
-                bw = min(max(0.17 * w * fw, 48), 900, 0.3 * w * fw)
-                bh = min(max(0.17 * h * fh, 48), 900, 0.3 * h * fh)
-                tw = min(w * fw - bw - 4, opt.max_side)
-                th = min(h * fh - bh - 4, opt.max_side)
-                sizes.append((int(tw / k), int(th / k), 0.8 * fw * fh))
-                bands.append((max(2, int(bw / k)), max(2, int(bh / k))))
         stride = max(1, min(H, W) // 100)
 
-        def risk(tw, th, bw, bh, Y, X):
-            def cells(v):
-                return max(1, round(v * k / cell))
-            gh, gw = match.maps.shape[:2]
-            bw, bh = cells(bw), cells(bh)
-            tw, th = min(cells(tw), gw - bw), min(cells(th), gh - bh)
-            return region.risk(match.gap(tw, th, bw, bh, np.minimum((Y * k / cell).round().astype(int), gh - th - bh),
-                                         np.minimum((X * k / cell).round().astype(int), gw - tw - bw)))
-        best = _choose_place(view, ok, sizes, bands, stride, sharp, risk) \
-            or _choose_place(view, inside, sizes, bands, stride, sharp, risk)
+        def risk(*place):
+            return match.risk(*place, k / cell)
+
+        def choose(least):
+            sizes, bands = [], []
+            for fw in np.linspace(1.0, least, 16):
+                for fh in np.linspace(1.0, least, 16):
+                    bw = min(max(0.17 * w * fw, 48), 900, 0.3 * w * fw)
+                    bh = min(max(0.17 * h * fh, 48), 900, 0.3 * h * fh)
+                    tw = min(w * fw - bw - 4, opt.max_side)
+                    th = min(h * fh - bh - 4, opt.max_side)
+                    sizes.append((int(tw / k), int(th / k), 0.8 * fw * fh))
+                    bands.append((max(2, int(bw / k)), max(2, int(bh / k))))
+            return _choose_place(view, ok, sizes, bands, stride, sharp, risk) \
+                or _choose_place(view, inside, sizes, bands, stride, sharp, risk)
+        # 照片明暗差别大时，宁可小一点也要均匀；木纹有醒目的山形纹，太小了一眼就看出重复
+        least = max(least, 0.55) if grain else least
+        # 框小、纹路又斜的时候，转正以后放不下这么大的一块，只好再小一点
+        best = choose(least) or choose(0.6 * least) or choose(0.2)
         size = (min(opt.max_side, int(best[1] * k)), min(opt.max_side, int(best[2] * k)))
         band = (int(best[5] * k), int(best[6] * k))
         ox = min(best[3] * k, w - size[0] - band[0] - 1)
@@ -815,10 +822,10 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
                 else:
                     warnings.append("没有找到清楚的孔或突出结构，接缝按差异最小处理，没有设保护区域")
     with timer.step("接缝"):
-        tile, guard_t, s = seam.make_tile(ext, (w, h), (bw, bh), guard, plan.get("grain"))
+        tile, guard_t, s = seam.make_tile(ext, (w, h), (bw, bh), guard, plan.get("grain"), plan["cells"] is not None)
         recipe |= {"左右接缝": s["seam_x"], "上下接缝": s["seam_y"]}
-        if plan["cells"] is None and not plan["grain"] and max(dose) > 0:
-            rest = lighting.settle(tile, *(min(v, 1.0) for v in dose))
+        if not plan.get("grain") and max(dose) > 0:
+            rest = lighting.settle(tile, *(min(v, 1.0) for v in dose), least=plan.get("longest", 0))
             if rest is not None:
                 tile = lighting.apply_wrapped(tile, rest)
                 recipe["收尾增益"] = rest

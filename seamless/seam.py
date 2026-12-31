@@ -212,7 +212,51 @@ def _keep_contrast(a, b, s):
     return np.maximum(la * (1 - s) + lb * s + (fa * (1 - s) + fb * s) * k, 0)
 
 
-def join(img, size, band, protect=None, closed=False, feather=1.0, fibres=False):
+def _blend(a, b, d, closed=False):
+    """规则花纹的分粗细拼合：细节沿接缝切开，保持清楚；反光和色调在宽一些的范围里过渡，不留硬边。
+
+    a、b 是对齐好的同样大小的两层，d 是离接缝的距离（小于 0 用 a，大于 0 用 b）。两层是同一种花纹，
+    粗的差别只能来自光线，一律平缓过渡；细的几档要看对不对得上，对不上（孔之间的皮纹）仍然切开，免得叠出重影。
+    随机纹理不用这个办法：石子、皱褶这些东西切开看着自然，平缓过渡反而像半透明的重影。
+    """
+    h, w = d.shape
+    n = min(h, 128) if closed else 0
+    if n:
+        a, b, d = (np.concatenate([v[-n:], v, v[:n]]) for v in (a, b, d))
+    x = np.arange(w, dtype=np.float32)
+    edge = max(w / 6, 1.0)
+    lo, hi = (np.clip(v / edge, 0, 1) for v in (x + 0.5, w - x - 0.5))
+    lo, hi = lo * lo * (3 - 2 * lo), hi * hi * (3 - 2 * hi)      # 重叠带的两边必须完全用回原来那一层
+    hard = (d > 0).astype(np.float32)
+
+    def blur(v, s):
+        k = max(1, int(s // 4))
+        if k == 1:
+            return cv2.GaussianBlur(v, (0, 0), s, borderType=cv2.BORDER_REFLECT)
+        small = cv2.resize(v, (max(1, v.shape[1] // k), max(1, v.shape[0] // k)), interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small, (0, 0), s / k, borderType=cv2.BORDER_REFLECT)
+        return cv2.resize(small, (v.shape[1], v.shape[0]), interpolation=cv2.INTER_LINEAR)
+    narrow = cv2.GaussianBlur(hard, (0, 0), 1.0, borderType=cv2.BORDER_REPLICATE)
+    out, pa, pb = 0, a, b
+    last = narrow
+    for s in (2.0, 4.0, 8.0, 16.0, 32.0, 64.0):
+        if s > w / 7:
+            break
+        la, lb = blur(a, s), blur(b, s)
+        fa, fb = pa - la, pb - lb
+        ga, gb = fa.mean(axis=2), fb.mean(axis=2)
+        same = blur(ga * gb, 3 * s) / (np.sqrt(blur(ga * ga, 3 * s) * blur(gb * gb, 3 * s)) + 1e-9)
+        last = 1 - (1 - blur(hard, s) * lo) * hi
+        m = last if s >= 16 else narrow + (last - narrow) * np.clip((same - 0.5) / 0.35, 0, 1)
+        rho = np.clip(same, 0, 1)                              # 对不上的两层叠在一起会变淡，补回来
+        k = 1 / np.sqrt(np.maximum(m * m + (1 - m) ** 2 + 2 * rho * m * (1 - m), 0.4))
+        out = out + fa * ((1 - m) * k)[..., None] + fb * (m * k)[..., None]
+        pa, pb = la, lb
+    out = np.maximum(out + pa * (1 - last[..., None]) + pb * last[..., None], 0)
+    return out[n:-n] if n else out
+
+
+def join(img, size, band, protect=None, closed=False, feather=1.0, fibres=False, aligned=False):
     """把图像右侧多出来的 band 列叠到左侧，得到横向可以无缝平铺的图。
 
     img 宽 size + band。返回 (结果, 结果的保护区域, 接缝位置, 平均代价, 每个像素被改动的程度)。
@@ -250,7 +294,8 @@ def join(img, size, band, protect=None, closed=False, feather=1.0, fibres=False)
     r2, l2 = _match_detail(r2, l2, prot, band / 2.5, ramp[..., 0], closed)
     soft = soft[..., None]
     out = img[:, :size].copy()
-    out[:, :band] = _keep_contrast(r2, l2, soft) if fibres else r2 * (1 - soft) + l2 * soft
+    out[:, :band] = _keep_contrast(r2, l2, soft) if fibres else _blend(r2, l2, d, closed) if aligned \
+        else r2 * (1 - soft) + l2 * soft
     prot_out = None
     if protect is not None:
         prot_out = protect[:, :size].copy()
@@ -282,17 +327,19 @@ def right_left_mix(right, left, d):
     return np.where(d > 0, left, right)
 
 
-def make_tile(img, size, band, protect=None, grain=None):
+def make_tile(img, size, band, protect=None, grain=None, aligned=False):
     """img 是 (高 + 纵向重叠, 宽 + 横向重叠) 的图，返回两个方向都能无缝平铺的贴图和接缝信息。
 
     grain 是纹路走向（横向、竖向或 None），横切纹路的那条接缝改用顺着纤维错开的拼法。
+    aligned 表示两侧的花纹是按格子对齐的，反光和色调可以平缓过渡。
     """
     (w, h), (bw, bh) = size, band
-    a, pa, seam_x, cost_x, mix_a, gap_x = join(img, w, bw, protect, fibres=grain == "横向")
+    a, pa, seam_x, cost_x, mix_a, gap_x = join(img, w, bw, protect, fibres=grain == "横向", aligned=aligned)
 
     def turn(v):
         return None if v is None else np.ascontiguousarray(np.swapaxes(v, 0, 1))
-    b, pb, seam_y, cost_y, mix_b, gap_y = join(turn(a), h, bh, turn(pa), closed=True, fibres=grain == "竖向")
+    b, pb, seam_y, cost_y, mix_b, gap_y = join(turn(a), h, bh, turn(pa), closed=True, fibres=grain == "竖向",
+                                               aligned=aligned)
     # 第一条接缝在第二步里也被搬动了：记录最终贴图上的接缝位置
     lab = np.zeros((h + bh, w), bool)
     lab[:, :bw] = np.arange(bw)[None] < seam_x[:, None]      # True：来自右侧多出来的部分

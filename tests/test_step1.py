@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
-from seamless import imageio, job, lighting, project, region, worker
+from seamless import imageio, job, lighting, project, region, seam, worker
 from seamless.color import srgb_to_linear
 from seamless.pipeline import Options, process
 
@@ -307,3 +307,50 @@ def test_big_patterns_are_not_evened_away():
     a = cv2.GaussianBlur(np.random.default_rng(3).standard_normal((700, 900)).astype(np.float32), (0, 0), 45)
     assert lighting.settle(rgb(0.5 + 0.12 * a / a.std() + 0.1 * (grain(700, 900) - 0.5))) is None
     assert lighting.settle(rgb(grain(700, 900)), 0.0, 0.0) is None
+
+
+def _squares(h, w, d=60):
+    y, x = np.mgrid[0:h, 0:w]
+    return 0.45 + 0.2 * np.sign(np.sin(2 * np.pi * x / d) * np.sin(2 * np.pi * y / d))
+
+
+def test_tone_differences_fade_on_aligned_patterns():
+    """金属反光让同一块花纹一侧偏亮：花纹对齐以后，格子里面不能留下亮度台阶，花纹的边也不能糊。"""
+    h, w = 600, 400
+    q = _squares(h, w).astype(np.float32)
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    d = x - w / 2 + 0.5 + 20 * np.sin(y / 25)
+    a, b = (np.repeat((q * k)[..., None], 3, 2) for k in (1.25, 1.0))
+    out = seam._blend(a, b, d)[..., 0]
+    jump, edge = np.abs(np.diff(out, axis=1)), np.abs(np.diff(q, axis=1)) > 0.1
+    near = cv2.dilate(edge.astype(np.uint8), np.ones((3, 9), np.uint8)) > 0
+    assert jump[~near].max() < 0.03                                      # 直接切开会有 0.06 到 0.16 的台阶
+    assert np.median(jump[edge]) > 0.35                                 # 花纹的边还是一步到位
+    assert np.allclose(out[:, 0], a[:, 0, 0]) and np.allclose(out[:, -1], b[:, -1, 0])      # 重叠带两边完全用回原来的
+    assert np.allclose(seam._blend(b, b, d), b, atol=1e-5)               # 两层一样时什么都不变
+
+
+def test_large_patterns_get_a_larger_area(monkeypatch):
+    """大块花纹（石材）取太小一眼就看出重复：同一张照片，认出是大块花纹时要比当成细纹时取得大。"""
+    k = np.linspace(0, 1, 1600)[None]
+    a = cv2.GaussianBlur(np.random.default_rng(6).standard_normal((1200, 1600)).astype(np.float32), (0, 0), 45)
+    fine = grain(1200, 1600, 5, 2.0) * (1 - k) + grain(1200, 1600, 5, 5.0) * k
+    stone = rgb(0.3 * (fine - 0.5) + 0.5 + 0.10 * a / a.std())
+    assert region._patchy(region.measure(stone)[1]) > max(1, 1.3 * region._patchy(region.measure(rgb(fine))[1]))
+
+    def size():
+        (x0, y0, x1, y1), _ = region.recommend(stone)
+        return (x1 - x0) * (y1 - y0)
+    large = size()
+    monkeypatch.setattr(region, "_patchy", lambda maps: 0.0)
+    assert large > size()
+
+
+def test_slanted_brushing_in_a_small_area_still_works():
+    """拉丝斜了十几度、框又窄，转正以后放不下原来要求的大小：要自动取小一点，不能报错。"""
+    y, x = np.mgrid[0:900, 0:700].astype(np.float32)
+    a = np.random.default_rng(8).standard_normal(4000).astype(np.float32)
+    a = np.interp(x * np.cos(0.3) + y * np.sin(0.3) + 300, np.arange(4000), cv2.GaussianBlur(a[None], (0, 0), 1.5)[0])
+    p = rgb(0.6 + 0.08 * a / a.std())
+    r = process(p, Options(route="随机", usable=(100, 50, 420, 850)))
+    assert abs(r.info["选区"]["贴图横向在照片里的倾斜角"]) > 10 and min(r.tile.shape[:2]) > 60
