@@ -138,10 +138,9 @@ def run(path, out_dir, row=None, folder=None):
     side = Timer()
     with side.step("预览"):
         line = seam.seam_lines(res.source)
-        bw, bh = res.info["重叠带像素"]
         h, w = line.shape
         n = min(900, h, w)
-        here = (bh // 2, bw // 2)
+        here = res.info["接缝交叉位置"][::-1]
         imageio.save_preview(out_dir / "1_原图和选区.jpg", preview.outline(photo.rgb, res.polygon))
         corner = preview.corner(res.tile, n, here)
         imageio.save_preview(out_dir / "2_四角交汇处_原始大小.jpg", corner, 93)

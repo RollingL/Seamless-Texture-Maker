@@ -440,16 +440,23 @@ def test_compare_and_overlays_draw(win, tmp_path):
     opened(win, photo(tmp_path))
     processed(win)
     v = win.tile_view
-    v.corner()
+    corner = next(b for b in win.tile_tools if b.text() == "四角交汇")
+    QTest.mouseClick(corner, LEFT)
     plain = v.grab().toImage()
     for b in win.toggles:
         QTest.mouseClick(b, LEFT)
         assert v.grab().toImage() != plain
         QTest.mouseClick(b, LEFT)
     assert v.grab().toImage() == plain and v.k() == pytest.approx(1.0)
-    win._spot()
+    win._spot("最可疑位置")
     v.repeat(5)
     assert v.k() < 1
+    QTest.mouseClick(corner, LEFT)                                   # 画面正中要真的有接缝，而且横竖两条都经过
+    folder, (w, h) = win.result["文件夹"], (v.tile.w, v.tile.h)
+    line = np.unpackbits(np.load(folder / "接缝.npy"), axis=1)[:, :w] > 0
+    x, y = round(v.centre.x()) % w, round(v.centre.y()) % h
+    near = np.roll(line, (30 - y, 30 - x), (0, 1))[:60, :60]
+    assert near[28:33, 28:33].any() and all(near[s].any() for s in (np.s_[0], np.s_[-1], np.s_[:, 0], np.s_[:, -1]))
 
 
 def test_scrolling_the_panel_never_changes_a_setting(win, tmp_path):

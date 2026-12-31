@@ -467,12 +467,8 @@ class TileView(Canvas):
         self.count = n
         self.fit()
 
-    def corner(self):
-        """四个角碰头的地方，原始大小。"""
-        if self.tile:
-            self.look(1.0, QPointF(self.tile.w, self.tile.h))
-
     def spot(self, xy):
+        """看贴图上的某个位置，原始大小。"""
         if self.tile:
             self.look(1.0, QPointF(self.tile.w + xy[0], self.tile.h + xy[1]))
 

@@ -804,6 +804,7 @@ def process(photo, opt: Options, flat=None, timer=None) -> Result:
         recipe |= {"左右接缝": s["seam_x"], "上下接缝": s["seam_y"]}
     with timer.step("检查"):
         line = seam.seam_lines(s["source"])
+        info["接缝交叉位置"] = seam.crossing(s["source"], (bw, bh))
         info["最可疑位置"] = _worst(s, metrics.worst_spot(tile, line), (w, h), (bw, bh))
         vis = metrics.seam_visibility(tile, line)
         jump = metrics.border_jump(tile)

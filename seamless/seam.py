@@ -308,6 +308,15 @@ def make_tile(img, size, band, protect=None, grain=None):
                                  gap_x=gap_x, gap_y=gap_y)
 
 
+def crossing(source, band):
+    """两条接缝交叉的位置 (x, y)。接缝在重叠带里，不在贴图边界上：边界两侧在原图里本来就相邻，看不出毛病。"""
+    source = source[:band[1] + 1, :band[0] + 1]
+    a = [source[:-1, :-1], source[:-1, 1:], source[1:, :-1], source[1:, 1:]]
+    kinds = sum(np.any([v == k for v in a], axis=0).astype(np.uint8) for k in range(4))
+    y, x = np.nonzero(kinds >= 3)
+    return (int(x[0]) + 1, int(y[0]) + 1) if len(x) else (band[0] // 2, band[1] // 2)
+
+
 def seam_lines(source):
     """由来源标记得到接缝经过的像素。贴图边界两侧在原图里本来就相邻，不算接缝。"""
     e = np.zeros(source.shape, bool)

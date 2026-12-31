@@ -69,8 +69,8 @@ class Window(QMainWindow):
         self.tools.buttonClicked.connect(lambda b: self._pick_tool(b.property("tool"), True))
         t = self.tile_view
         right = [tool("5×5", "平铺 5×5，看整体", call=lambda: t.repeat(5)), tool("10×10", "平铺 10×10，看远处有没有格子", call=lambda: t.repeat(10)),
-                 tool("四角交汇", "贴图四个角碰头的地方，原始大小", call=t.corner),
-                 tool("接缝最可疑处", "程序认为接缝最可能露馅的地方，原始大小", call=self._spot)]
+                 tool("四角交汇", "四块贴图相接、两条接缝交叉的地方，原始大小", call=lambda: self._spot("接缝交叉位置")),
+                 tool("接缝最可疑处", "程序认为接缝最可能露馅的地方，原始大小", call=lambda: self._spot("最可疑位置"))]
         self.toggles = [tool("接缝线", "用红线标出接缝走在哪里", True, lambda on: self._show("show_seam", on)),
                         tool("贴图边界", "标出每张贴图的边", True, lambda on: self._show("show_border", on)),
                         tool("处理前后", "左边处理前，右边处理后，中间的线可以拖", True, lambda on: self._show("compare", on)),
@@ -270,8 +270,8 @@ class Window(QMainWindow):
         self._show_area()
         notes = [n for n in d["说明"] if "没有颜色配置" not in n and "JPEG" not in n]
         if d["起伏分"] > 2.0:
-            notes.append("这张照片各处的清晰度、反光或纹理差别较大，整块用可能看得出接缝。看得出的话，点“画框”画一个小一点的框再试，"
-                         "边长约为照片短边的四成。虚焦、起皱的照片画小框也没用，最好重拍")
+            notes.append("这张照片各处的清晰度、反光或纹理差别较大，整块用可能看得出接缝。看得出的话，点“画框”，"
+                         "在平整清楚的地方画一个小一点的框，边长约为照片短边的四成。一处不行就换一处")
         self.panel.tell_photo(f"{d['路径'].name}\n{w} × {h} 像素，{d['位深']} 位" + (f"，{d['配置']}" if d["配置"] else ""), notes)
         self.tell("照片已打开。虚线框是推荐的区域，直接点“开始处理”就行")
         self._enable()
@@ -460,9 +460,9 @@ class Window(QMainWindow):
             self.panel.hide_result()
 
     # 看结果
-    def _spot(self):
+    def _spot(self, which):
         if self.result:
-            self.tile_view.spot(self.result["记录"]["测量结果"]["最可疑位置"])
+            self.tile_view.spot(self.result["记录"]["测量结果"][which])
 
     def _show(self, what, on):
         setattr(self.tile_view, what, on)
